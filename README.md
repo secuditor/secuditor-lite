@@ -113,7 +113,7 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 
 ### 1️⃣ Download
 - #### [SecuditorLite_2.4.5.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.4.5/SecuditorLite_2.4.5.zip) (21.9 MB)
-- **SHA-256:** 4a241371db7a5b2e9eac403bd1b004358be3e4c49ab63dbc8f69b48aa7f87242
+- **SHA-256:** 9e1f65657618208b5e6748958a2cf22035c3f584c5329cdaf59fc2a27299b992
 
 ### 2️⃣ Extract & Run
 - Unzip the file

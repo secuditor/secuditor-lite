@@ -483,17 +483,14 @@ def _parse_version_tuple(version):
     return nums
 
 def _is_newer_version(latest, current) -> bool:
-    latest_t, latest_has_suffix = _parse_version_parts(latest)
-    current_t, current_has_suffix = _parse_version_parts(current)
+    latest_t, _ = _parse_version_parts(latest)
+    current_t, _ = _parse_version_parts(current)
     if latest_t is None or current_t is None:
         return False
     max_len = max(len(latest_t), len(current_t))
     latest_t = latest_t + (0,) * (max_len - len(latest_t))
     current_t = current_t + (0,) * (max_len - len(current_t))
-    if latest_t != current_t:
-        return latest_t > current_t
-    # Treat a suffixed/debug/prerelease local build as older than the matching clean release
-    return (not latest_has_suffix) and current_has_suffix
+    return latest_t > current_t
 
 class _HybridSSLAdapter(HTTPAdapter):
     """Verify HTTPS against both the OS certificate store and certifi CA bundle."""
@@ -1624,10 +1621,11 @@ class OpSecGUI(tk.Tk):
         try:
             url = f"{self.VERSION_URL}?t={int(time.time())}"
             headers = {"User-Agent": f"Secuditor-Lite/{short_version}"}
-            response = requests.get(url, headers=headers, timeout=5)
-            response.raise_for_status()
-
-            data = response.json()
+            with requests.Session() as session:
+                session.mount("https://", _HybridSSLAdapter())
+                response = session.get(url, headers=headers, timeout=5)
+                response.raise_for_status()
+                data = response.json()
             if not isinstance(data, dict):
                 raise ValueError("Update payload is not a JSON object")
             product_data = data.get("secuditor_lite", {})
