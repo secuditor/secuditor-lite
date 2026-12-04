@@ -1,5 +1,358 @@
 # Secuditor Lite – Copyright (c) 2026 Menahem Levinski
 
+# ===== THEME CONSTANTS & HELPERS (DARK / LIGHT) =====
+DARK_BG_CHROME = "#1B2028"       # Toolbar, frames, panedwindow, dialogs
+DARK_BG_SURFACE = "#11161D"      # Report, treeview, console, entries
+DARK_BG_CONTROL = "#232A35"      # Buttons, checkbuttons
+DARK_BG_HOVER = "#2C3544"        # Hover / active button background
+DARK_BG_SELECT = "#24426B"       # Treeview / text selection background
+DARK_BG_LOCKED = "#1D2430"       # Locked tree rows during scan
+DARK_BG_STATUS = "#161B22"       # Status bar background
+DARK_BORDER = "#2E3746"          # Subtle dividers & borders
+DARK_FG_PRIMARY = "#E6EDF3"      # Main text
+DARK_FG_MUTED = "#9AA5B4"        # Secondary / muted labels
+DARK_FG_LINK = "#60A5FA"         # Hyperlinks
+DARK_FG_JUMP = "#93C5FD"         # Summary clickable jump links
+DARK_FG_PASS = "#4ADE80"         # Pass / Active / Strong Policy
+DARK_FG_FAIL = "#F87171"         # Fail / Inactive / Weak Policy
+DARK_FG_HIGH = "#FB7185"         # >= 90% CPU / RAM / Disk
+DARK_FG_WARN = "#FBBF24"         # Moderate Policy / Hello / PIN
+DARK_FG_DETECTED = "#C084FC"     # Detected highlight
+DARK_FG_NA = "#94A3B8"           # N/A status
+
+THEMES = {
+    "dark": {
+        "mode": "dark",
+        "bg_chrome": DARK_BG_CHROME,
+        "bg_surface": DARK_BG_SURFACE,
+        "bg_control": DARK_BG_CONTROL,
+        "bg_hover": DARK_BG_HOVER,
+        "bg_select": DARK_BG_SELECT,
+        "bg_locked": DARK_BG_LOCKED,
+        "bg_status": DARK_BG_STATUS,
+        "border": DARK_BORDER,
+        "fg_primary": DARK_FG_PRIMARY,
+        "fg_muted": DARK_FG_MUTED,
+        "fg_select": "#FFFFFF",
+        "fg_link": DARK_FG_LINK,
+        "fg_jump": DARK_FG_JUMP,
+        "fg_pass": DARK_FG_PASS,
+        "fg_fail": DARK_FG_FAIL,
+        "fg_high": DARK_FG_HIGH,
+        "fg_warn": DARK_FG_WARN,
+        "fg_detected": DARK_FG_DETECTED,
+        "fg_na": DARK_FG_NA,
+        "fg_host_pulse": DARK_FG_PRIMARY,
+        "search_match_bg": "#FDE047",
+        "search_match_fg": "#11161D",
+        "search_curr_bg": "#FB923C",
+        "search_curr_fg": "#11161D",
+        "btn_relief": "flat",
+        "btn_bd": 1,
+        "dialog_btn_bg": DARK_BG_CONTROL,
+        "dialog_btn_active_bg": DARK_BG_HOVER,
+        "dialog_btn_relief": "flat",
+        "dialog_btn_bd": 1,
+        "status_relief": "flat",
+        "status_bd": 0,
+        "menu_bg": DARK_BG_CONTROL,
+        "menu_active_bg": DARK_BG_SELECT,
+        "menu_active_fg": "#FFFFFF",
+    },
+    "light": {
+        "mode": "light",
+        "bg_chrome": "#F0F0F0",
+        "bg_surface": "#FFFFFF",
+        "bg_control": "#E2E2E2",
+        "bg_hover": "#D3D3D3",
+        "bg_select": "#0078D7",
+        "bg_locked": "#E8E8E8",
+        "bg_status": "#F0F0F0",
+        "border": "#C8C8C8",
+        "fg_primary": "#000000",
+        "fg_muted": "#555555",
+        "fg_select": "#FFFFFF",
+        "fg_link": "blue",
+        "fg_jump": "#000000",
+        "fg_pass": "darkgreen",
+        "fg_fail": "red",
+        "fg_high": "darkred",
+        "fg_warn": "#B45309",
+        "fg_detected": "#A855F7",
+        "fg_na": "#64748B",
+        "fg_host_pulse": "#1E293B",
+        "search_match_bg": "#FFF59D",
+        "search_match_fg": "#000000",
+        "search_curr_bg": "#FFA726",
+        "search_curr_fg": "#000000",
+        "btn_relief": "flat",
+        "btn_bd": 1,
+        "dialog_btn_bg": "#F0F0F0",
+        "dialog_btn_active_bg": "#F0F0F0",
+        "dialog_btn_relief": "raised",
+        "dialog_btn_bd": 2,
+        "status_relief": "sunken",
+        "status_bd": 1,
+        "menu_bg": "#F0F0F0",
+        "menu_active_bg": "#D3D3D3",
+        "menu_active_fg": "#000000",
+    },
+}
+
+
+_WIN32_UI_DLLS = None
+
+
+def _get_win32_ui_dlls():
+    """Return private, explicitly-typed (user32, dwmapi) WinDLL instances safe on x64/ARM64."""
+    global _WIN32_UI_DLLS
+    if _WIN32_UI_DLLS is not None:
+        return _WIN32_UI_DLLS
+    sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    user32 = ctypes.WinDLL(os.path.join(sys32, "user32.dll"))
+    dwmapi = ctypes.WinDLL(os.path.join(sys32, "dwmapi.dll"))
+
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.LoadIconW.restype = wintypes.HICON
+
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+
+    dwmapi.DwmSetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+    _WIN32_UI_DLLS = (user32, dwmapi)
+    return _WIN32_UI_DLLS
+
+
+def _apply_dark_titlebar(window, dark=True):
+    """Apply Windows 10/11 dark or light title bar (with Win11 caption color & Win10 live repaint)."""
+    if sys.platform != "win32":
+        return
+    try:
+        window.update_idletasks()
+        user32, dwmapi = _get_win32_ui_dlls()
+        raw_hwnd = int(window.winfo_id())
+        hwnd = user32.GetAncestor(wintypes.HWND(raw_hwnd), 2) or raw_hwnd
+        val_dark = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # 20 = Win10 20H1+/Win11, 19 = Win10 1809-1909
+            res = dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                wintypes.DWORD(attr),
+                ctypes.byref(val_dark),
+                ctypes.sizeof(val_dark),
+            )
+            if res == 0:
+                break
+        if dark:
+            # Windows 11 exact caption (#1B2028) & text (#E6EDF3) colors (COLORREF = 0x00BBGGRR)
+            caption_bgr = ctypes.c_uint(0x0028201B)
+            text_bgr = ctypes.c_uint(0x00F3EDE6)
+        else:
+            # DWMWA_COLOR_DEFAULT (0xFFFFFFFF) restores native Windows 11 light caption & text
+            caption_bgr = ctypes.c_uint(0xFFFFFFFF)
+            text_bgr = ctypes.c_uint(0xFFFFFFFF)
+        dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), wintypes.DWORD(35), ctypes.byref(caption_bgr), 4)
+        dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), wintypes.DWORD(36), ctypes.byref(text_bgr), 4)
+        # If already visible, force Windows 10/11 non-client frame repaint
+        if window.winfo_ismapped():
+            WM_NCACTIVATE = 0x0086
+            SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+            user32.SendMessageW(wintypes.HWND(hwnd), WM_NCACTIVATE, 0, 0)
+            user32.SendMessageW(wintypes.HWND(hwnd), WM_NCACTIVATE, 1, 0)
+            user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, SWP_FLAGS)
+    except Exception:
+        pass
+
+
+def _load_dark_icon(file_path, tint_rgb=(226, 232, 240), alpha_scale=1.0, preserve_accent=True):
+    """
+    Load a 32-bit RGBA PNG and recolor dark/accent strokes while preserving the
+    original 8-bit anti-aliased alpha channel (optionally scaled for dimmed states).
+    Pure stdlib (no Pillow required); falls back to raw tk.PhotoImage if non-RGBA.
+    """
+    import base64
+    import struct
+    import zlib
+
+    try:
+        with open(file_path, "rb") as f:
+            raw_png = f.read()
+
+        if not raw_png.startswith(b"\x89PNG\r\n\x1a\n"):
+            return tk.PhotoImage(file=file_path)
+
+        # Parse PNG chunks (IHDR + IDAT)
+        pos = 8
+        width = height = bit_depth = color_type = 0
+        idat_parts = []
+        while pos + 8 <= len(raw_png):
+            length, ctype = struct.unpack_from(">I4s", raw_png, pos)
+            chunk_data = raw_png[pos + 8 : pos + 8 + length]
+            pos += 12 + length
+            if ctype == b"IHDR":
+                width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk_data)
+                if bit_depth != 8 or color_type != 6 or interlace != 0:
+                    return tk.PhotoImage(file=file_path)
+            elif ctype == b"IDAT":
+                idat_parts.append(chunk_data)
+            elif ctype == b"IEND":
+                break
+
+        raw = zlib.decompress(b"".join(idat_parts))
+        bpp = 4
+        stride = width * bpp
+        prev = bytearray(stride)
+        tr, tg, tb = tint_rgb
+        out_rows = []
+        idx = 0
+
+        for _ in range(height):
+            ftype = raw[idx]
+            idx += 1
+            line = bytearray(raw[idx : idx + stride])
+            idx += stride
+
+            if ftype == 1:  # Sub
+                for i in range(bpp, stride):
+                    line[i] = (line[i] + line[i - bpp]) & 0xFF
+            elif ftype == 2:  # Up
+                for i in range(stride):
+                    line[i] = (line[i] + prev[i]) & 0xFF
+            elif ftype == 3:  # Average
+                for i in range(stride):
+                    left = line[i - bpp] if i >= bpp else 0
+                    line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+            elif ftype == 4:  # Paeth
+                for i in range(stride):
+                    a = line[i - bpp] if i >= bpp else 0
+                    b = prev[i]
+                    c = prev[i - bpp] if i >= bpp else 0
+                    p = a + b - c
+                    pa = abs(p - a)
+                    pb = abs(p - b)
+                    pc = abs(p - c)
+                    pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                    line[i] = (line[i] + pr) & 0xFF
+
+            out = bytearray(stride)
+            for i in range(0, stride, 4):
+                r, g, b, a = line[i], line[i + 1], line[i + 2], line[i + 3]
+                if a == 0:
+                    continue
+                if preserve_accent:
+                    spread = max(r, g, b) - min(r, g, b)
+                    # Continuous chroma blend (0.0 = neutral charcoal -> 1.0 = brand blue accent)
+                    sat = min(1.0, spread / 55.0)
+                    # Bright lifted accent keeps exact brand hue while popping cleanly on dark bg
+                    ar = min(255, int(r * 1.45 + 22))
+                    ag = min(255, int(g * 1.35 + 16))
+                    ab = min(255, int(b * 1.25 + 26))
+                    nr = int(tr * (1.0 - sat) + ar * sat)
+                    ng = int(tg * (1.0 - sat) + ag * sat)
+                    nb = int(tb * (1.0 - sat) + ab * sat)
+                else:
+                    nr, ng, nb = tr, tg, tb
+                out[i] = nr
+                out[i + 1] = ng
+                out[i + 2] = nb
+                out[i + 3] = max(0, min(255, int(a * alpha_scale)))
+
+            out_rows.append(b"\x00" + bytes(out))
+            prev = line
+
+        def _make_chunk(tag, payload):
+            return (
+                struct.pack(">I", len(payload))
+                + tag
+                + payload
+                + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+            )
+
+        rebuilt = (
+            b"\x89PNG\r\n\x1a\n"
+            + _make_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + _make_chunk(b"IDAT", zlib.compress(b"".join(out_rows), level=6))
+            + _make_chunk(b"IEND", b"")
+        )
+        return tk.PhotoImage(data=base64.b64encode(rebuilt))
+    except Exception:
+        return tk.PhotoImage(file=file_path)
+
+
+def _create_dark_scrolled_text(parent, horiz_scroll=False, palette=None, **text_kwargs):
+    """Create a themed Text widget paired with auto-hiding clam ttk.Scrollbar(s)."""
+    p = palette or THEMES["light"]
+    container = tk.Frame(
+        parent,
+        bg=p["border"],
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=p["border"],
+        highlightcolor=p["border"],
+    )
+    inner = tk.Frame(container, bg=p["bg_surface"], bd=0)
+    inner.pack(fill="both", expand=True)
+    inner.grid_rowconfigure(0, weight=1)
+    inner.grid_columnconfigure(0, weight=1)
+    container._inner = inner
+
+    text = tk.Text(
+        inner,
+        bg=p["bg_surface"],
+        fg=p["fg_primary"],
+        insertbackground=p["fg_primary"],
+        selectbackground=p["bg_select"],
+        selectforeground=p["fg_select"],
+        bd=0,
+        highlightthickness=0,
+        **text_kwargs,
+    )
+    vbar = ttk.Scrollbar(inner, orient="vertical", command=text.yview, style="Dark.Vertical.TScrollbar")
+
+    def _vbar_set(first, last):
+        vbar.set(first, last)
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            vbar.grid_remove()
+        else:
+            vbar.grid()
+
+    text.configure(yscrollcommand=_vbar_set)
+    text.grid(row=0, column=0, sticky="nsew")
+    vbar.grid(row=0, column=1, sticky="ns")
+    vbar.grid_remove()
+
+    if horiz_scroll:
+        hbar = ttk.Scrollbar(inner, orient="horizontal", command=text.xview, style="Dark.Horizontal.TScrollbar")
+
+        def _hbar_set(first, last):
+            hbar.set(first, last)
+            if float(first) <= 0.0 and float(last) >= 1.0:
+                hbar.grid_remove()
+            else:
+                hbar.grid()
+
+        text.configure(xscrollcommand=_hbar_set)
+        hbar.grid(row=1, column=0, sticky="ew")
+        hbar.grid_remove()
+
+    return container, text
+
 import requests, json, logging, time, psutil
 import sys, io, re, os, posixpath, webbrowser, subprocess
 import socket, ssl, ipaddress, traceback
@@ -16,12 +369,17 @@ from datetime import datetime
 from secuditor_utilities import (
     TrafficFlow,
     LanScanner,
+    WifiAuditor,
+    FileChecker,
     NetStatus,
     SpeedTest,
     resource_path,
     set_window_icon,
     attach_native_modal,
     load_oui_database,
+    set_theme_mode,
+    get_config_value,
+    start_tool_theme_listener,
 )
 import secuditor_scanners
 from secuditor_scanners import SSLInspection, SensitivePaths, SuspiciousProcesses, SuspiciousProxy, WebBrowserScanner
@@ -64,6 +422,22 @@ if sys.platform == "win32":
         pass
 
 _ALLOWED_DOWNLOAD_HOSTS = {"secuditor.com", "www.secuditor.com", "updates.secuditor.com"}
+_DEFAULT_WEBSITE_URL = "https://secuditor.com"
+_DEFAULT_VERSION_URL = "https://updates.secuditor.com/version.json"
+_DEFAULT_PRIVACY_URL = "https://github.com/secuditor/secuditor-lite/blob/main/PRIVACY.md"
+_DEFAULT_LICENSE_URL = "https://github.com/secuditor/secuditor-lite/blob/main/LICENSE.txt"
+_DEFAULT_CONTACT_EMAIL = "info@secuditor.com"
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+
+def _get_safe_config_url(section, key, default_url):
+    val = get_config_value(section, key, default_url)
+    return val.strip() if _is_safe_download_url(val) else default_url
+
+
+def _get_default_theme_mode():
+    val = str(get_config_value("app", "default_theme", "light")).strip().lower()
+    return "dark" if val == "dark" else "light"
 
 def _is_safe_download_url(url: str) -> bool:
     if not isinstance(url, str):
@@ -93,23 +467,33 @@ def _is_safe_download_url(url: str) -> bool:
         return True
     return False
 
-def _parse_version_tuple(version):
+def _parse_version_parts(version):
+    """Parse leading numeric version tuple and whether a prerelease/debug suffix is present."""
     if not isinstance(version, str):
-        return None
-    parts = [p for p in version.strip().lstrip("vV").split(".") if p]
-    if not parts or not all(p.isdigit() for p in parts):
-        return None
-    return tuple(int(p) for p in parts)
+        return None, False
+    m = re.match(r"^[vV]?(\d+(?:\.\d+)*)(?:([_\-+].*))?$", version.strip())
+    if not m:
+        return None, False
+    nums = tuple(int(p) for p in m.group(1).split("."))
+    has_suffix = bool(m.group(2))
+    return nums, has_suffix
+
+def _parse_version_tuple(version):
+    nums, _ = _parse_version_parts(version)
+    return nums
 
 def _is_newer_version(latest, current) -> bool:
-    latest_t = _parse_version_tuple(latest)
-    current_t = _parse_version_tuple(current)
+    latest_t, latest_has_suffix = _parse_version_parts(latest)
+    current_t, current_has_suffix = _parse_version_parts(current)
     if latest_t is None or current_t is None:
         return False
     max_len = max(len(latest_t), len(current_t))
     latest_t = latest_t + (0,) * (max_len - len(latest_t))
     current_t = current_t + (0,) * (max_len - len(current_t))
-    return latest_t > current_t
+    if latest_t != current_t:
+        return latest_t > current_t
+    # Treat a suffixed/debug/prerelease local build as older than the matching clean release
+    return (not latest_has_suffix) and current_has_suffix
 
 class _HybridSSLAdapter(HTTPAdapter):
     """Verify HTTPS against both the OS certificate store and certifi CA bundle."""
@@ -298,20 +682,22 @@ def calculate_score_with_breakdown(data):
         elif not isinstance(endpoint, list):
             endpoint = []
 
-        av_list = endpoint if endpoint else defender
-        av_active = any(isinstance(av, str) and "Active" in av for av in av_list)
+        all_av = [av for av in (endpoint + defender) if isinstance(av, str) and av.strip()]
+        active_avs = [av for av in all_av if "(Active)" in av]
+        inactive_avs = [av for av in all_av if "(Inactive)" in av]
 
-        if av_list:
-            first_item = _as_str(av_list[0])
-            words = first_item.split()
-            av_name = " ".join(words[:2]) if len(words) >= 2 else first_item
-        else:
-            av_name = "Unknown"
+        def _short_av_name(entry):
+            clean = _as_str(entry).split("(")[0].strip() or _as_str(entry)
+            words = clean.split()
+            return " ".join(words[:2]) if len(words) >= 2 else clean
 
-        if av_active:
-            _set_score("Endpoint Protection", 10, "Pass", av_name, "Operates", "Hvy")
+        if active_avs:
+            _set_score("Endpoint Protection", 10, "Pass", _short_av_name(active_avs[0]), "Operates", "Hvy")
+        elif inactive_avs:
+            _set_score("Endpoint Protection", -25, "Fail", _short_av_name(inactive_avs[0]), "Inactive", "Hvy")
         else:
-            _set_score("Endpoint Protection", -25, "Fail", av_name, "Inactive", "Hvy")
+            # All entries are Unknown or empty (e.g., Windows Server without SecurityCenter2/Defender)
+            _set_na("Endpoint Protection")
 
     _safe_section("Endpoint Protection", _score_antivirus)
 
@@ -495,11 +881,15 @@ def calculate_score_with_breakdown(data):
 
         domain_set = ensure_dict(get_domain_settings())
         laps = _as_str(domain_set.get("LAPS", "Not Detected"), default="Not Detected")
+        domain_type = _as_str(domain_set.get("Type", ""), default="").strip()
 
-        if laps in ("Not Detected", "Disabled"):
-            _set_score("LAPS Protection", -15, "Fail", "Enterprise Related", "Inactive", "Med")
-        elif laps == "Enabled":
+        if laps == "Enabled":
             _set_score("LAPS Protection", 5, "Pass", "Enterprise Related", "Enforced", "Med")
+        elif secuditor_modules.is_domain_controller():
+            # AD/Entra LAPS is not applicable on Domain Controllers
+            _set_na("LAPS Protection")
+        elif laps in ("Not Detected", "Disabled"):
+            _set_score("LAPS Protection", -15, "Fail", "Enterprise Related", "Inactive", "Med")
         else:
             _set_na("LAPS Protection")
 
@@ -517,7 +907,11 @@ def calculate_score_with_breakdown(data):
 
         if credential_pro == "Enabled (Protected Process Light)" and credential_gua == "Enabled":
             _set_score("Credential Guard", 5, "Pass", "Enterprise Related", "Enforced", "Med")
-        elif credential_gua in ("Unknown", "Not supported by current Windows edition"):
+        elif credential_gua in (
+            "Unknown",
+            "Not supported by current Windows edition",
+            "Not supported on Domain Controllers",
+        ):
             _set_na("Credential Guard")
         else:
             _set_score("Credential Guard", -10, "Fail", "Enterprise Related", "Inactive", "Med")
@@ -543,13 +937,18 @@ def calculate_score_with_breakdown(data):
 
         affiliation_full = _as_str(policy.get("Policy Affiliation", "Unknown")).strip()
         cleaned = re.sub(r"\(.*?\)", "", affiliation_full).strip()
-        parts = cleaned.split()
-        affiliation_first = parts[0] if parts else "Unknown"
+        cleaned_l = cleaned.casefold()
 
-        if affiliation_first == "Domain":
+        if cleaned_l in ("hybrid azure ad", "hybrid entra id"):
+            directory = "Hybrid Entra ID"
+            _set_score("Domain Settings", 0, "Pass", directory, "Managed", "Med")
+        elif cleaned_l in ("azure ad", "entra id"):
+            directory = "Microsoft Entra ID"
+            _set_score("Domain Settings", 0, "Pass", directory, "Managed", "Med")
+        elif cleaned_l.startswith("domain"):
             directory = "Active Directory"
             _set_score("Domain Settings", 0, "Pass", directory, "Managed", "Med")
-        elif affiliation_first == "Workgroup":
+        elif cleaned_l.startswith("workgroup"):
             directory = "Workgroup (Local)"
             _set_score("Domain Settings", 0, "Pass", directory, "Default", "Med")
         else:
@@ -614,6 +1013,8 @@ def calculate_score_with_breakdown(data):
         psr = _as_str(remote.get("PowerShell Remoting", "Unknown"))
         if psr.startswith("Enabled, Potentially Dangerous"):
             _set_score("PowerShell Remoting", -15, "Fail", "Remote Access", "Exposed", "Med")
+        elif psr.startswith(("Enabled, Moderate Risk", "Enabled, Low Risk")):
+            _set_score("PowerShell Remoting", 0, "Pass", "Remote Access", "Default", "Med")
         elif psr.startswith("Disabled"):
             _set_score("PowerShell Remoting", 0, "Pass", "Remote Access", "Disabled", "Med")
         else:
@@ -746,7 +1147,7 @@ def calculate_score_with_breakdown(data):
             _set_score("Remote Desktop", -10, "Fail", "Remote Access", "Exposed", "Med")
         elif rdp.startswith("Enabled, Low Risk"):
             _set_score("Remote Desktop", 0, "Pass", "Remote Access", "Default", "Med")
-        elif rdp == "Disabled":
+        elif rdp.startswith("Disabled"):
             _set_score("Remote Desktop", 0, "Pass", "Remote Access", "Disabled", "Med")
         else:
             _set_na("Remote Desktop")
@@ -839,8 +1240,23 @@ class OpSecGUI(tk.Tk):
         
         secuditor_modules.set_scan_mode(run_all=False, single=False)
         
+        # --- App configuration (data/configuration.json with safe fallbacks) ---
+        self.APP_NAME = get_config_value("app", "name", "Secuditor Lite")
+        self.CURRENT_VERSION = get_config_value("app", "version", "2.4.1")
+        self.APP_COPYRIGHT = get_config_value(
+            "app", "copyright", "Copyright © 2026 Menahem Levinski. All rights reserved."
+        )
+        self.WEBSITE_URL = _get_safe_config_url("links", "website_url", _DEFAULT_WEBSITE_URL)
+        self.WEBSITE_DISPLAY = get_config_value("links", "website_display", "www.secuditor.com")
+        raw_email = get_config_value("links", "contact_email", _DEFAULT_CONTACT_EMAIL)
+        self.CONTACT_EMAIL = raw_email if _EMAIL_RE.fullmatch(str(raw_email)) else _DEFAULT_CONTACT_EMAIL
+        self.PRIVACY_URL = _get_safe_config_url("links", "privacy_policy_url", _DEFAULT_PRIVACY_URL)
+        self.LICENSE_URL = _get_safe_config_url("links", "license_url", _DEFAULT_LICENSE_URL)
+        self.VERSION_URL = _get_safe_config_url("updates", "version_url", _DEFAULT_VERSION_URL)
+        self.download_url = self.WEBSITE_URL
+
         # ✅ Define the target server before calling
-        connecting_server = "https://secuditor.com"
+        connecting_server = self.WEBSITE_URL
         SERVER_CONNECTION = check_transmission_port(connecting_server)
         if SERVER_CONNECTION["reachable"]:
             print(
@@ -859,9 +1275,6 @@ class OpSecGUI(tk.Tk):
 
         # --- Shared state ---
         self.FQDN = socket.getfqdn()
-        self.CURRENT_VERSION = "2.4.1"
-        self.VERSION_URL = "https://updates.secuditor.com/version.json"
-        self.download_url = "https://secuditor.com"
 
         self.latest_version = self.fetch_latest_version()
         self.version_check = _is_newer_version(self.latest_version, self.CURRENT_VERSION)
@@ -880,16 +1293,18 @@ class OpSecGUI(tk.Tk):
                     self.iconphoto(False, icon)
                 else:
                     # Fallback to system info icon
-                    user32 = ctypes.windll.user32
+                    user32, _ = _get_win32_ui_dlls()
                     WM_SETICON = 0x80
                     ICON_BIG = 1
                     ICON_SMALL = 0
                     IDI_INFORMATION = 32516
-                    hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
-                    hicon = user32.LoadIconW(0, IDI_INFORMATION)
+                    raw_hwnd = int(self.winfo_id())
+                    hwnd = user32.GetParent(wintypes.HWND(raw_hwnd)) or raw_hwnd
+                    hicon = user32.LoadIconW(None, ctypes.c_void_p(IDI_INFORMATION))
                     if hicon:
-                        user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon)
-                        user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon)
+                        hicon_lp = ctypes.c_ssize_t(hicon).value
+                        user32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, ICON_BIG, hicon_lp)
+                        user32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, ICON_SMALL, hicon_lp)
         except Exception as e:
             print(f"⚠️ Could not load icon: {e}")
 
@@ -904,14 +1319,14 @@ class OpSecGUI(tk.Tk):
 
         self.WELCOME_UPDATED = [
             "",
-            f" Secuditor Lite is Up to Date ✔️",
+            f" {self.APP_NAME} is Up to Date ✔️",
             "",
             "",
         ]
 
         self.WELCOME_OUTDATED = [
             "",
-            f" Secuditor Lite is Outdated ⚠",
+            f" {self.APP_NAME} is Outdated ⚠",
             f" Download the Latest Version Here: {self.download_url}",
             "",
             "",
@@ -931,7 +1346,7 @@ class OpSecGUI(tk.Tk):
         
         # --- window setup ---
         set_window_icon(self)
-        self.title(f"Secuditor Lite")
+        self.title(self.APP_NAME)
         self.geometry("1024x768")
         self.minsize(900, 600)
         self.resizable(False, False)
@@ -946,6 +1361,10 @@ class OpSecGUI(tk.Tk):
         x = (screen_width // 2) - (window_width // 2)
         y = (screen_height // 2) - (window_height // 2)
         self.geometry(f"{window_width}x{window_height}+{x}+{y}")
+
+        self._theme_mode = _get_default_theme_mode()
+        set_theme_mode(self._theme_mode)
+        self.configure(bg=self._palette()["bg_chrome"])
 
         # --- shared state ---
         self.data_cache = {}
@@ -995,7 +1414,11 @@ class OpSecGUI(tk.Tk):
         #self.after(100, self.ask_run_full_audit)
 
         # Show window only after setup is complete
+        _apply_dark_titlebar(self, dark=(self._theme_mode == "dark"))
         self.deiconify()
+
+    def _palette(self):
+        return THEMES[getattr(self, "_theme_mode", "light")]
     
     def show_network_status(self):
         self.net_status.show_network_status(self)
@@ -1003,7 +1426,7 @@ class OpSecGUI(tk.Tk):
     def show_download_speed(self):
         self.speedtest.show_download_speed()
 
-    _ALLOWED_STANDALONE_TOOLS = ("trafficflow", "lanscanner")
+    _ALLOWED_STANDALONE_TOOLS = ("trafficflow", "lanscanner", "wifiaudit", "filecheck")
 
     @staticmethod
     def _find_visible_hwnds_for_pid(pid):
@@ -1111,10 +1534,11 @@ class OpSecGUI(tk.Tk):
 
         if parent_geom:
             cmd.extend(["--parent-geom", parent_geom])
+        cmd.extend(["--theme", getattr(self, "_theme_mode", "light")])
         if "--debug" in sys.argv:
             cmd.append("--debug")
 
-        popen_kwargs = {"shell": False, "close_fds": True}
+        popen_kwargs = {"shell": False, "close_fds": True, "stdin": subprocess.PIPE}
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -1129,6 +1553,25 @@ class OpSecGUI(tk.Tk):
                 parent=self,
             )
 
+    def _notify_tool_procs_theme(self, mode):
+        """Push live theme updates to any open detached TrafficFlow / LanScanner windows."""
+        payload = f"THEME:{mode}\n".encode("ascii")
+        for tool_name, proc in list(getattr(self, "_tool_procs", {}).items()):
+            if proc is None or proc.poll() is not None:
+                self._tool_procs.pop(tool_name, None)
+                if proc is not None and proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                continue
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+
     def _on_main_close(self):
         """Gracefully close open standalone tool processes and shut down the main window."""
         try:
@@ -1141,6 +1584,11 @@ class OpSecGUI(tk.Tk):
             pass
         for proc in list(getattr(self, "_tool_procs", {}).values()):
             self._request_graceful_close_process(proc)
+            if proc is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
         try:
             self.destroy()
         except tk.TclError:
@@ -1150,18 +1598,28 @@ class OpSecGUI(tk.Tk):
         print("LAN Discovery function clicked")
         self._launch_tool_process("lanscanner")
 
+    def show_wifi_audit_run(self):
+        print("Wi-Fi Audit function clicked")
+        self._launch_tool_process("wifiaudit")
+
     def show_traflow_run(self):
         print("Traffic Flow function clicked")
         self._launch_tool_process("trafficflow")
+
+    def show_filecheck_run(self):
+        print("Filescan function clicked")
+        self._launch_tool_process("filecheck")
                 
-    def fetch_latest_version(self):
-        version = str(self.CURRENT_VERSION)
-        parts = version.split(".")
+    def _fetch_latest_version_detail(self):
+        """Fetch latest version metadata from VERSION_URL. Returns (ok, latest_version, download_url, error_kind)."""
+        version = str(self.CURRENT_VERSION).strip()
+        clean_version = re.split(r"[_\-+]", version, maxsplit=1)[0].lstrip("vV") or version
+        parts = [p for p in clean_version.split(".") if p]
 
         if len(parts) >= 2:
             short_version = ".".join(parts[-2:])
         else:
-            short_version = version
+            short_version = clean_version
 
         try:
             url = f"{self.VERSION_URL}?t={int(time.time())}"
@@ -1170,13 +1628,16 @@ class OpSecGUI(tk.Tk):
             response.raise_for_status()
 
             data = response.json()
-            product_data = data.get("secuditor_lite", {}) if isinstance(data, dict) else {}
+            if not isinstance(data, dict):
+                raise ValueError("Update payload is not a JSON object")
+            product_data = data.get("secuditor_lite", {})
             if not isinstance(product_data, dict):
                 product_data = {}
 
+            dl_url = self.download_url
             candidate_url = product_data.get("download_url")
             if _is_safe_download_url(candidate_url):
-                self.download_url = candidate_url.strip()
+                dl_url = candidate_url.strip()
 
             raw_latest = product_data.get("latest_version")
             if isinstance(raw_latest, str) and raw_latest.strip():
@@ -1188,20 +1649,57 @@ class OpSecGUI(tk.Tk):
                 f"Current version: {self.CURRENT_VERSION}\n"
                 f"Latest available version: {latest_version}"
             )
-            return latest_version
+            return True, latest_version, dl_url, None
 
+        except ValueError as e:
+            print(
+                f"Current version: {self.CURRENT_VERSION}\n"
+                f"⚠️ Invalid update server response: {e}"
+            )
+            return False, self.CURRENT_VERSION, self.download_url, "invalid_response"
         except Exception as e:
             print(
                 f"Current version: {self.CURRENT_VERSION}\n"
                 f"⚠️ Could not fetch latest available version: {e}"
             )
-            return self.CURRENT_VERSION
+            return False, self.CURRENT_VERSION, self.download_url, "network_error"
+
+    def fetch_latest_version(self):
+        ok, latest_version, dl_url, _ = self._fetch_latest_version_detail()
+        if ok:
+            self.download_url = dl_url
+        return latest_version
+
+    def _set_toolbar_locked(self, locked: bool):
+        """Soft-lock toolbar buttons using dimmed RGBA icons (avoids Tk's bright gray stipple box)."""
+        self._toolbar_locked = bool(locked)
+        p = self._palette()
+        is_dark = self._theme_mode == "dark"
+        icons = (
+            self._toolbar_disabled_icons_by_mode[self._theme_mode]
+            if self._toolbar_locked
+            else self._toolbar_icons_by_mode[self._theme_mode]
+        )
+        active_bg = p["bg_chrome"] if self._toolbar_locked else p["bg_hover"]
+        lbl_fg = ("#5A6577" if is_dark else "#888888") if self._toolbar_locked else p["fg_primary"]
+
+        for btn, icon_key in getattr(self, "_toolbar_buttons", ()):
+            btn.configure(
+                image=icons[icon_key],
+                bg=p["bg_chrome"],
+                activebackground=active_bg,
+                takefocus=0 if self._toolbar_locked else 1,
+            )
+        for lbl in getattr(self, "_toolbar_labels", ()):
+            lbl.configure(bg=p["bg_chrome"], fg=lbl_fg)
+
+        if hasattr(self, "menu_button") and hasattr(self, "menu_popup"):
+            self.menu_button.configure(menu="" if self._toolbar_locked else self.menu_popup)
 
     def lock_main_widgets(self):
         """Disable interactive widgets only, leave window frame functional."""
-        # --- Toolbar buttons ---
-        for btn in [self.run_btn, self.home_btn, self.txt_btn, self.upt_btn, self.about_btn, self.network_btn, self.lan_btn, self.traf_btn]:
-            btn.config(state="disabled")
+        # --- Toolbar buttons (dimmed transparent icons, no Tk gray stipple overlay) ---
+        self._set_toolbar_locked(True)
 
         for w in [
             getattr(self, "report_search_entry", None),
@@ -1211,10 +1709,6 @@ class OpSecGUI(tk.Tk):
         ]:
             if w is not None:
                 w.config(state="disabled")
-
-        # --- Menu button ---
-        if hasattr(self, "menu_button"):
-            self.menu_button.config(state="disabled")
 
         # --- Treeview nodes: fully lock selection and expand/collapse ---
         self._tree_bindings = {}
@@ -1230,7 +1724,8 @@ class OpSecGUI(tk.Tk):
         self._tree_down_id = self.tree.bind("<Down>", lambda e: "break")
 
         # Gray out tree items to indicate locked state and collapse all
-        self.tree.tag_configure("locked", background="#E0E0E0")
+        p = self._palette()
+        self.tree.tag_configure("locked", background=p["bg_locked"], foreground=p["fg_muted"])
         for iid in self.tree.get_children():
             self.tree.item(iid, tags=("locked",))
             self.tree.item(iid, open=False)
@@ -1252,8 +1747,7 @@ class OpSecGUI(tk.Tk):
     def unlock_main_widgets(self):
         """Re-enable previously disabled widgets."""
         # Toolbar buttons
-        for btn in [self.run_btn, self.home_btn, self.txt_btn, self.upt_btn, self.about_btn, self.network_btn, self.lan_btn, self.traf_btn]:
-            btn.config(state="normal")
+        self._set_toolbar_locked(False)
 
         for w in [
             getattr(self, "report_search_entry", None),
@@ -1263,10 +1757,6 @@ class OpSecGUI(tk.Tk):
         ]:
             if w is not None:
                 w.config(state="normal")
-        
-        # Menu button
-        if hasattr(self, "menu_button"):
-            self.menu_button.config(state="normal")
 
         # --- Restore Treeview bindings ---
         if hasattr(self, "_tree_bindings"):
@@ -1342,7 +1832,8 @@ class OpSecGUI(tk.Tk):
 
     # --- About version ---
     def show_about_version(self):
-        about_win = tk.Toplevel(self)
+        p = self._palette()
+        about_win = tk.Toplevel(self, bg=p["bg_chrome"])
         about_win.withdraw()  # hide while configuring
 
         set_window_icon(about_win)
@@ -1369,6 +1860,7 @@ class OpSecGUI(tk.Tk):
             logo_label = tk.Label(
                 about_win,
                 image=logo,
+                bg=p["bg_chrome"],
                 bd=0
             )
             logo_label.image = logo
@@ -1381,13 +1873,17 @@ class OpSecGUI(tk.Tk):
         # Application Information
         tk.Label(
             about_win,
-            text=f"Secuditor Lite – Version {self.CURRENT_VERSION}",
+            text=f"{self.APP_NAME} – Version {self.CURRENT_VERSION}",
+            bg=p["bg_chrome"],
+            fg=p["fg_primary"],
             font=("Segoe UI", 11, "bold")
         ).pack(pady=(2, 0))
 
         tk.Label(
             about_win,
-            text="Copyright © 2026 Menahem Levinski. All rights reserved.",
+            text=self.APP_COPYRIGHT,
+            bg=p["bg_chrome"],
+            fg=p["fg_muted"],
             font=("Segoe UI", 9)
         ).pack(pady=(4, 0))
 
@@ -1395,42 +1891,40 @@ class OpSecGUI(tk.Tk):
         tk.Frame(
             about_win,
             height=1,
-            bg="#d0d0d0"
+            bg=p["border"]
         ).pack(fill="x", padx=35, pady=(15, 10))
 
         # Documents
-        documents_frame = tk.Frame(about_win)
+        documents_frame = tk.Frame(about_win, bg=p["bg_chrome"])
         documents_frame.pack()
 
         privacy_link = tk.Label(
             documents_frame,
             text="Privacy Policy (on GitHub)",
             font=("Segoe UI", 10, "underline"),
-            fg="blue",
+            bg=p["bg_chrome"],
+            fg=p["fg_link"],
             cursor="hand2"
         )
         privacy_link.pack(pady=(0, 7))
 
         privacy_link.bind(
             "<Button-1>",
-            lambda e: webbrowser.open(
-                "https://github.com/secuditor/secuditor-lite/blob/main/PRIVACY.md"
-            )
+            lambda e: webbrowser.open(self.PRIVACY_URL)
         )
 
         # License Agreement
         def open_license(event=None):
             about_win.grab_release()
 
-            webbrowser.open(
-                "https://github.com/secuditor/secuditor-lite/blob/main/LICENSE.txt"
-            )
+            webbrowser.open(self.LICENSE_URL)
 
         license_link = tk.Label(
             documents_frame,
             text="License Agreement (on GitHub)",
             font=("Segoe UI", 10, "underline"),
-            fg="blue",
+            bg=p["bg_chrome"],
+            fg=p["fg_link"],
             cursor="hand2"
         )
         license_link.pack()
@@ -1444,29 +1938,32 @@ class OpSecGUI(tk.Tk):
         tk.Frame(
             about_win,
             height=1,
-            bg="#d0d0d0"
+            bg=p["border"]
         ).pack(fill="x", padx=35, pady=(15, 10))
 
         # Contact & Website
-        info_frame = tk.Frame(about_win)
+        info_frame = tk.Frame(about_win, bg=p["bg_chrome"])
         info_frame.pack(pady=(8, 0))
 
         # --- Contact ---
-        contact_frame = tk.Frame(info_frame)
+        contact_frame = tk.Frame(info_frame, bg=p["bg_chrome"])
         contact_frame.grid(row=0, column=0, padx=(0, 25))
 
         tk.Label(
             contact_frame,
             text="Contact Us",
+            bg=p["bg_chrome"],
+            fg=p["fg_primary"],
             font=("Segoe UI", 9, "bold")
         ).pack()
 
-        email_address = "info@secuditor.com"
+        email_address = self.CONTACT_EMAIL
 
         email_link = tk.Label(
             contact_frame,
             text=email_address,
-            fg="blue",
+            bg=p["bg_chrome"],
+            fg=p["fg_link"],
             cursor="hand2",
             font=("Segoe UI", 10, "underline")
         )
@@ -1478,19 +1975,22 @@ class OpSecGUI(tk.Tk):
         )
 
         # --- Official Website ---
-        website_frame = tk.Frame(info_frame)
+        website_frame = tk.Frame(info_frame, bg=p["bg_chrome"])
         website_frame.grid(row=0, column=1, padx=(25, 0))
 
         tk.Label(
             website_frame,
             text="Official Website",
+            bg=p["bg_chrome"],
+            fg=p["fg_primary"],
             font=("Segoe UI", 9, "bold")
         ).pack()
 
         website_link = tk.Label(
             website_frame,
-            text="www.secuditor.com",
-            fg="blue",
+            text=self.WEBSITE_DISPLAY,
+            bg=p["bg_chrome"],
+            fg=p["fg_link"],
             cursor="hand2",
             font=("Segoe UI", 10, "underline")
         )
@@ -1498,7 +1998,7 @@ class OpSecGUI(tk.Tk):
 
         website_link.bind(
             "<Button-1>",
-            lambda e: webbrowser.open_new("https://secuditor.com")
+            lambda e: webbrowser.open_new(self.WEBSITE_URL)
         )
 
         # Keyboard shortcuts
@@ -1513,6 +2013,7 @@ class OpSecGUI(tk.Tk):
         )
 
         # Make modal
+        _apply_dark_titlebar(about_win, dark=(self._theme_mode == "dark"))
         attach_native_modal(self, about_win)
 
         self.wait_window(about_win)
@@ -1521,9 +2022,9 @@ class OpSecGUI(tk.Tk):
     def check_update_clicked(self):
 
         print("Check Update function started")
-        net_status = self.net_status.check_internet_connection()
+        p = self._palette()
         
-        update_win = tk.Toplevel(self)
+        update_win = tk.Toplevel(self, bg=p["bg_chrome"])
         update_win.withdraw()
 
         set_window_icon(update_win)
@@ -1538,23 +2039,78 @@ class OpSecGUI(tk.Tk):
         update_win.resizable(False, False)
 
         width, height = 350, 150
+        self.update_idletasks()
+        sw = update_win.winfo_screenwidth()
+        sh = update_win.winfo_screenheight()
+        try:
+            is_iconic = self.state() == "iconic"
+        except tk.TclError:
+            is_iconic = False
         main_x = self.winfo_x()
         main_y = self.winfo_y()
-        update_win.geometry(
-            f"{width}x{height}+{main_x + (self.winfo_width()//2 - width//2)}+"
-            f"{main_y + (self.winfo_height()//2 - height//2)}"
-        )
+        if is_iconic or main_x <= -10000 or main_y <= -10000:
+            pos_x = max(0, (sw - width) // 2)
+            pos_y = max(0, (sh - height) // 2)
+        else:
+            pos_x = max(0, min(main_x + (self.winfo_width() - width) // 2, max(0, sw - width)))
+            pos_y = max(0, min(main_y + (self.winfo_height() - height) // 2, max(0, sh - height)))
+        update_win.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
 
-        status_label = tk.Label(update_win, text="Checking for updates...")
+        status_label = tk.Label(
+            update_win,
+            text="Checking for updates...",
+            bg=p["bg_chrome"],
+            fg=p["fg_primary"],
+            font=("Segoe UI", 10),
+        )
         status_label.pack(pady=20)
 
         def close_update():
             update_win.destroy()
 
+        def _make_ok_btn():
+            return tk.Button(
+                update_win,
+                text="OK",
+                width=8,
+                bg=p["dialog_btn_bg"],
+                fg=p["fg_primary"],
+                activebackground=p["dialog_btn_active_bg"],
+                activeforeground=p["fg_primary"],
+                relief=p["dialog_btn_relief"],
+                bd=p["dialog_btn_bd"],
+                command=close_update,
+            )
+
+        _apply_dark_titlebar(update_win, dark=(self._theme_mode == "dark"))
         attach_native_modal(self, update_win)
 
-        try:
-            if net_status["Connected"]:
+        def _render_update_result(connected, ok, latest_ver, dl_url, err_kind):
+            try:
+                if not update_win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+
+            if connected and ok:
+                self.latest_version = latest_ver
+                self.download_url = dl_url
+                self.version_check = _is_newer_version(latest_ver, self.CURRENT_VERSION)
+                self.WELCOME_OUTDATED = [
+                    "",
+                    f" {self.APP_NAME} is Outdated ⚠",
+                    f" Download the Latest Version Here: {self.download_url}",
+                    "",
+                    "",
+                ]
+                # Refresh welcome banner live if the hostname/welcome node is currently displayed
+                try:
+                    sel = self.tree.selection()
+                    if sel and self.tree.item(sel[0], "text") == self.hostname:
+                        self._render_welcome_report()
+                except Exception:
+                    pass
+
                 if self.version_check:
                     status_label.config(
                         text=f"⚠️ Update Available! (Latest: {self.latest_version})"
@@ -1562,7 +2118,7 @@ class OpSecGUI(tk.Tk):
                     print("Check Update function completed")
 
                     def open_download():
-                        safe_url = self.download_url if _is_safe_download_url(self.download_url) else "https://secuditor.com"
+                        safe_url = self.download_url if _is_safe_download_url(self.download_url) else self.WEBSITE_URL
                         webbrowser.open(safe_url)
                         self.clipboard_clear()
                         self.clipboard_append(safe_url)
@@ -1571,8 +2127,10 @@ class OpSecGUI(tk.Tk):
                     download_btn = tk.Button(
                         update_win,
                         text=f"Download ({self.download_url})",
-                        fg="blue",
-                        bg="#F0F0F0",
+                        fg=p["fg_link"],
+                        bg=p["bg_chrome"],
+                        activebackground=p["bg_hover"],
+                        activeforeground=p["fg_link"],
                         cursor="hand2",
                         relief="flat",
                         font=("Segoe UI", 10, "underline"),
@@ -1584,25 +2142,38 @@ class OpSecGUI(tk.Tk):
                         text=f"✔ You are Up to Date (v{self.CURRENT_VERSION})"
                     )
                     print("Check Update function completed")
-                    ok_btn = tk.Button(update_win, text="OK", width=8, command=close_update)
+                    ok_btn = _make_ok_btn()
                     ok_btn.pack(pady=10)
-
+            elif err_kind == "invalid_response":
+                status_label.config(text="❌ Update Check Failed (Invalid Server Response)")
+                ok_btn = _make_ok_btn()
+                ok_btn.pack(pady=10)
+                print("Check Update function failed. Invalid Server Response")
             else:
-                # Handles connection errors, timeouts, DNS failure, 403/404, etc.
                 status_label.config(text="❌ Update Check Failed (No Internet or Server Error)")
                 print("Update check error: No internet connection or server unreachable.")
-                ok_btn = tk.Button(update_win, text="OK", width=8, command=close_update)
+                ok_btn = _make_ok_btn()
                 ok_btn.pack(pady=10)
                 print("Check Update function failed. No internet connection")
 
-        except ValueError as e:
-            # Handles invalid JSON response
-            status_label.config(text="❌ Update Check Failed (Invalid Server Response)")
-            print(f"Update check error: {e}")
-            ok_btn = tk.Button(update_win, text="OK", width=8, command=close_update)
-            ok_btn.pack(pady=10)
-            print("Check Update function failed. Invalid Server Response")
+        def _update_worker():
+            ok, latest_ver, dl_url, err_kind = self._fetch_latest_version_detail()
+            connected = ok
+            if not ok and err_kind != "invalid_response":
+                try:
+                    net_status = self.net_status.check_internet_connection()
+                    connected = bool(net_status.get("Connected"))
+                except Exception:
+                    connected = False
+            try:
+                self.after(
+                    0,
+                    lambda: _render_update_result(connected, ok, latest_ver, dl_url, err_kind),
+                )
+            except tk.TclError:
+                pass
 
+        threading.Thread(target=_update_worker, daemon=True, name="Check-Update").start()
         self.wait_window(update_win)
 
     def _close_realtime_log(self):
@@ -1621,7 +2192,7 @@ class OpSecGUI(tk.Tk):
         super().destroy()
 
     def show_exit_program(self):
-        self.destroy()  # closes the main window and exits the program
+        self._on_main_close()
 
     # --- Start capturing IDLE Shell output automatically ---
     def start_idle_logging(self):
@@ -1820,171 +2391,124 @@ class OpSecGUI(tk.Tk):
                 
     # --- UI builders ---
     def _build_toolbar(self):
-        bar = tk.Frame(self, bd=1, relief="flat", bg="#F0F0F0")
+        p = self._palette()
+        bar = tk.Frame(self, bd=0, relief="flat", bg=p["bg_chrome"])
         bar.pack(side="top", fill="x")
+        self._toolbar_frame = bar
 
-        def load_icon(filename):
-            return tk.PhotoImage(
-                file=resource_path(os.path.join("icons", filename))
+        icon_files = {
+            "speed": "speed_icon.png",
+            "network": "network_icon.png",
+            "lan": "lan_icon.png",
+            "wifi": "wifi_icon.png",
+            "filecheck": "filecheck_icon.png",
+            "run": "run_icon.png",
+            "txt": "txt_icon.png",
+            "traf": "traf_icon.png",
+            "home": "home_icon.png",
+            "about": "about_icon.png",
+            "menu": "menu_icon.png",
+            "toggle": "toggle_icon.png",
+        }
+        self._toolbar_icons_by_mode = {"dark": {}, "light": {}}
+        self._toolbar_disabled_icons_by_mode = {"dark": {}, "light": {}}
+        for key, filename in icon_files.items():
+            full_path = resource_path(os.path.join("icons", filename))
+            self._toolbar_icons_by_mode["dark"][key] = _load_dark_icon(full_path)
+            self._toolbar_icons_by_mode["light"][key] = tk.PhotoImage(file=full_path)
+            self._toolbar_disabled_icons_by_mode["dark"][key] = _load_dark_icon(
+                full_path, tint_rgb=(78, 90, 108), alpha_scale=0.55, preserve_accent=False
+            )
+            self._toolbar_disabled_icons_by_mode["light"][key] = _load_dark_icon(
+                full_path, tint_rgb=(150, 158, 170), alpha_scale=0.55, preserve_accent=False
             )
 
-        self.speed_icon    = load_icon("speed_icon.png")
-        self.network_icon  = load_icon("network_icon.png")
-        self.lan_icon      = load_icon("lan_icon.png")
-        self.run_icon      = load_icon("run_icon.png")
-        self.txt_icon      = load_icon("txt_icon.png")
-        self.traf_icon     = load_icon("traf_icon.png")
-        self.about_icon    = load_icon("about_icon.png")
-        self.home_icon     = load_icon("home_icon.png")
-        self.menu_icon     = load_icon("menu_icon.png")
-        
-        # --- Hover function ---
-        def set_btn_bg(btn, color):
-            btn['bg'] = color
+        icons = self._toolbar_icons_by_mode[self._theme_mode]
+        self.speed_icon    = icons["speed"]
+        self.network_icon  = icons["network"]
+        self.lan_icon      = icons["lan"]
+        self.wifi_icon     = icons["wifi"]
+        self.filecheck_icon = icons["filecheck"]
+        self.run_icon      = icons["run"]
+        self.txt_icon      = icons["txt"]
+        self.traf_icon     = icons["traf"]
+        self.home_icon     = icons["home"]
+        self.about_icon    = icons["about"]
+        self.menu_icon     = icons["menu"]
+        self.toggle_icon   = icons["toggle"]
 
-        # --- Right-aligned Speed Test button ---
-        upt_frame = tk.Frame(bar, bg="#F0F0F0")
-        upt_frame.pack(side="right", padx=0, pady=5)
+        self._toolbar_locked = False
+        self._toolbar_item_frames = []
+        self._toolbar_buttons = []
+        self._toolbar_labels = []
 
-        self.upt_btn = tk.Button(
-            upt_frame, image=self.speed_icon, command=self.show_download_speed,
-            bg="#F0F0F0", bd=2, relief="flat", padx=10, pady=10
+        # --- Hover helpers (palette-aware) ---
+        def on_enter(btn):
+            if not getattr(self, "_toolbar_locked", False) and str(btn.cget("state")) != "disabled":
+                btn.configure(bg=self._palette()["bg_hover"])
+
+        def on_leave(btn):
+            btn.configure(bg=self._palette()["bg_chrome"])
+
+        def _make_tb_button(side, icon_key, label_text, command=None, padx=0, is_menubutton=False):
+            frame = tk.Frame(bar, bg=p["bg_chrome"])
+            frame.pack(side=side, padx=padx, pady=5)
+            self._toolbar_item_frames.append(frame)
+
+            if is_menubutton:
+                btn = tk.Menubutton(
+                    frame, image=icons[icon_key],
+                    bg=p["bg_chrome"], activebackground=p["bg_hover"],
+                    bd=2, relief="flat", padx=10, pady=10
+                )
+            else:
+                def _guarded_cmd(fn=command):
+                    if not getattr(self, "_toolbar_locked", False) and fn is not None:
+                        fn()
+                btn = tk.Button(
+                    frame, image=icons[icon_key], command=_guarded_cmd,
+                    bg=p["bg_chrome"], activebackground=p["bg_hover"],
+                    bd=2, relief="flat", padx=10, pady=10
+                )
+            btn.pack()
+            btn.bind("<Enter>", lambda e, b=btn: on_enter(b))
+            btn.bind("<Leave>", lambda e, b=btn: on_leave(b))
+            self._toolbar_buttons.append((btn, icon_key))
+
+            lbl = tk.Label(frame, text=label_text, bg=p["bg_chrome"], fg=p["fg_primary"], font=("Segoe UI", 8))
+            lbl.pack()
+            self._toolbar_labels.append(lbl)
+            return btn, lbl
+
+        # --- Right-aligned utility & audit buttons ---
+        self.upt_btn, _       = _make_tb_button("right", "speed",     "Speed",    self.show_download_speed, padx=0)
+        self.network_btn, _   = _make_tb_button("right", "network",   "NAT",      self.show_network_status, padx=0)
+        self.lan_btn, _       = _make_tb_button("right", "lan",       "LAN",      self.show_lanscan_run,    padx=0)
+        self.wifi_btn, _      = _make_tb_button("right", "wifi",      "Wi-Fi",    self.show_wifi_audit_run, padx=3)
+        self.traf_btn, _      = _make_tb_button("right", "traf",      "Traffic",  self.show_traflow_run,    padx=3)
+        self.filecheck_btn, _ = _make_tb_button("right", "filecheck", "Filescan", self.show_filecheck_run,  padx=3)
+        self.run_btn, _       = _make_tb_button("right", "run",       "Audit",    self.ask_run_full_audit,  padx=3)
+
+        # --- Left-aligned buttons: Menu, Home, About, Export, Theme Toggle ---
+        self.menu_button, _ = _make_tb_button("left", "menu",  "Menu",   padx=0, is_menubutton=True)
+        self.home_btn, _    = _make_tb_button("left", "home",  "Home",   self.show_welcome_screen, padx=(5, 0))
+        self.about_btn, _   = _make_tb_button("left", "about", "About",  self.show_about_version,  padx=(5, 0))
+        self.txt_btn, _     = _make_tb_button("left", "txt",   "Export", self.save_as_txt_clicked, padx=(5, 0))
+        toggle_text = "Light" if self._theme_mode == "dark" else "Dark"
+        self.theme_btn, self.theme_label = _make_tb_button(
+            "left", "toggle", toggle_text, self.toggle_theme, padx=(5, 0)
         )
-        self.upt_btn.pack()
-        self.upt_btn.bind("<Enter>", lambda e: set_btn_bg(self.upt_btn, "#D3D3D3"))
-        self.upt_btn.bind("<Leave>", lambda e: set_btn_bg(self.upt_btn, "#F0F0F0"))
-
-        upt_label = tk.Label(upt_frame, text="Speed", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        upt_label.pack()
-
-        # --- Right-aligned NAT button ---
-        network_frame = tk.Frame(bar, bg="#F0F0F0")
-        network_frame.pack(side="right", padx=0, pady=5)
-
-        self.network_btn = tk.Button(
-            network_frame, image=self.network_icon, command=self.show_network_status,
-            bg="#F0F0F0", bd=2, relief="flat", padx=10, pady=10
-        )
-        self.network_btn.pack()
-        self.network_btn.bind("<Enter>", lambda e: set_btn_bg(self.network_btn, "#D3D3D3"))
-        self.network_btn.bind("<Leave>", lambda e: set_btn_bg(self.network_btn, "#F0F0F0"))
-
-        robot_label = tk.Label(network_frame, text="NAT", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        robot_label.pack()
-
-        # --- Right-aligned LAN button ---
-        lan_frame = tk.Frame(bar, bg="#F0F0F0")
-        lan_frame.pack(side="right", padx=0, pady=5)
-
-        self.lan_btn = tk.Button(
-            lan_frame, image=self.lan_icon, command=self.show_lanscan_run,
-            bg="#F0F0F0", bd=2, relief="flat", padx=10, pady=10
-        )
-        self.lan_btn.pack()
-        self.lan_btn.bind("<Enter>", lambda e: set_btn_bg(self.lan_btn, "#D3D3D3"))
-        self.lan_btn.bind("<Leave>", lambda e: set_btn_bg(self.lan_btn, "#F0F0F0"))
-
-        robot_label = tk.Label(lan_frame, text="LAN", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        robot_label.pack()
-
-        # --- Right-aligned Traffic button ---
-        traf_frame = tk.Frame(bar, bg="#F0F0F0")
-        traf_frame.pack(side="right", padx=3, pady=5)
-
-        self.traf_btn = tk.Button(
-            traf_frame, image=self.traf_icon, command=self.show_traflow_run,
-            bg="#F0F0F0", bd=2, relief="flat", padx=10, pady=10
-        )
-        self.traf_btn.pack()
-        self.traf_btn.bind("<Enter>", lambda e: set_btn_bg(self.traf_btn, "#D3D3D3"))
-        self.traf_btn.bind("<Leave>", lambda e: set_btn_bg(self.traf_btn, "#F0F0F0"))
-
-        txt_label = tk.Label(traf_frame, text="Traffic", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        txt_label.pack()
-
-        # --- Right-aligned Run button ---
-        run_frame = tk.Frame(bar, bg="#F0F0F0")
-        run_frame.pack(side="right", padx=3, pady=5)
-
-        self.run_btn = tk.Button(
-            run_frame, image=self.run_icon, command=self.ask_run_full_audit,
-            bg="#F0F0F0", bd=2, relief="flat", padx=10, pady=10
-        )
-        self.run_btn.pack()
-        self.run_btn.bind("<Enter>", lambda e: set_btn_bg(self.run_btn, "#D3D3D3"))
-        self.run_btn.bind("<Leave>", lambda e: set_btn_bg(self.run_btn, "#F0F0F0"))
-
-        run_label = tk.Label(run_frame, text="Audit", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        run_label.pack()
-
-        # --- Menu button ---
-        menu_frame = tk.Frame(bar, bg="#F0F0F0")
-        menu_frame.pack(side="left", padx=0, pady=5)
-
-        self.menu_button = tk.Menubutton(
-            menu_frame, image=self.menu_icon,
-            bg="#F0F0F0", activebackground="#D3D3D3",
-            bd=2, relief="flat", padx=10, pady=10
-        )
-        self.menu_button.pack()  # vertical stacking
-        self.menu_button.bind("<Enter>", lambda e: set_btn_bg(self.menu_button, "#D3D3D3"))
-        self.menu_button.bind("<Leave>", lambda e: set_btn_bg(self.menu_button, "#F0F0F0"))
-
-        menu_label = tk.Label(menu_frame, text="Menu", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        menu_label.pack()
-
-        # --- Home button ---
-        home_frame = tk.Frame(bar, bg="#F0F0F0")
-        home_frame.pack(side="left", padx=(5, 0), pady=5)
-
-        self.home_btn = tk.Button(
-            home_frame, image=self.home_icon,
-            command=self.show_welcome_screen,
-            bg="#F0F0F0", bd=2, relief="flat", padx=10, pady=10
-        )
-        self.home_btn.pack()  # vertical stacking
-        self.home_btn.bind("<Enter>", lambda e: set_btn_bg(self.home_btn, "#D3D3D3"))
-        self.home_btn.bind("<Leave>", lambda e: set_btn_bg(self.home_btn, "#F0F0F0"))
-
-        home_label = tk.Label(home_frame, text="Home", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        home_label.pack()
-        
-        # --- About button ---
-        about_frame = tk.Frame(bar, bg="#F0F0F0")
-        about_frame.pack(side="left", padx=5, pady=5)
-
-        self.about_btn = tk.Button(
-            about_frame, image=self.about_icon,
-            command=self.show_about_version,
-            bg="#F0F0F0", bd=2, relief="flat", padx=10, pady=10
-        )
-        self.about_btn.pack()  # vertical stacking
-        self.about_btn.bind("<Enter>", lambda e: set_btn_bg(self.about_btn, "#D3D3D3"))
-        self.about_btn.bind("<Leave>", lambda e: set_btn_bg(self.about_btn, "#F0F0F0"))
-
-        about_label = tk.Label(about_frame, text="About", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        about_label.pack()
-
-        # --- Right-aligned TXT button ---
-        txt_frame = tk.Frame(bar, bg="#F0F0F0")
-        txt_frame.pack(side="left", padx=0, pady=5)
-
-        self.txt_btn = tk.Button(
-            txt_frame, image=self.txt_icon, command=self.save_as_txt_clicked,
-            bg="#F0F0F0", bd=2, relief="flat", padx=10, pady=10
-        )
-        self.txt_btn.pack()
-        self.txt_btn.bind("<Enter>", lambda e: set_btn_bg(self.txt_btn, "#D3D3D3"))
-        self.txt_btn.bind("<Leave>", lambda e: set_btn_bg(self.txt_btn, "#F0F0F0"))
-
-        txt_label = tk.Label(txt_frame, text="Export", bg="#F0F0F0", fg="#000", font=("Segoe UI", 8))
-        txt_label.pack()
 
         # --- Menu items ---
-        menu = tk.Menu(self.menu_button, tearoff=0, bg="#F0F0F0", fg="black",
-                       activebackground="#D3D3D3", activeforeground="black")
+        menu = tk.Menu(
+            self.menu_button, tearoff=0,
+            bg=p["menu_bg"], fg=p["fg_primary"],
+            activebackground=p["menu_active_bg"], activeforeground=p["menu_active_fg"]
+        )
         menu.add_command(label="Security Audit", command=self.ask_run_full_audit)
+        menu.add_command(label="Filescan", command=self.show_filecheck_run)
         menu.add_command(label="Traffic Flow", command=self.show_traflow_run)
+        menu.add_command(label="Wi-Fi Audit", command=self.show_wifi_audit_run)
         menu.add_command(label="LAN Discovery", command=self.show_lanscan_run)
         menu.add_separator()
         menu.add_command(label="NAT Status", command=self.show_network_status)
@@ -1997,10 +2521,244 @@ class OpSecGUI(tk.Tk):
         menu.add_command(label="About", command=self.show_about_version)
         menu.add_command(label="Exit", command=self.show_exit_program)
         self.menu_button.config(menu=menu)
+        self.menu_popup = menu
 
         # --- Score Frame (hidden initially) ---
-        self.score_frame = tk.Frame(bar, bg="#F0F0F0")
+        self.score_frame = tk.Frame(bar, bg=p["bg_chrome"])
         self.after(0, self.update_score_label)
+
+        # Subtle bottom toolbar divider
+        self._toolbar_divider = tk.Frame(self, height=1, bg=p["border"])
+        self._toolbar_divider.pack(side="top", fill="x")
+
+    def toggle_theme(self):
+        """Toggle between Dark and Light UI modes across the main window and child dialogs/tools."""
+        new_mode = "light" if self._theme_mode == "dark" else "dark"
+        self.apply_theme(new_mode)
+
+    def _apply_ttk_theme_styles(self, p):
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure(
+            "Treeview",
+            background=p["bg_surface"],
+            fieldbackground=p["bg_surface"],
+            foreground=p["fg_primary"],
+            bordercolor=p["border"],
+            lightcolor=p["border"],
+            darkcolor=p["border"],
+            rowheight=24,
+            font=("Segoe UI", 10),
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", p["bg_select"])],
+            foreground=[("selected", p["fg_select"])],
+        )
+        for orient_name in ("Dark.Vertical.TScrollbar", "Dark.Horizontal.TScrollbar"):
+            style.configure(
+                orient_name,
+                background=p["bg_control"],
+                troughcolor=p["bg_surface"],
+                bordercolor=p["bg_surface"],
+                arrowcolor=p["fg_muted"],
+                lightcolor=p["bg_control"],
+                darkcolor=p["bg_control"],
+            )
+            style.map(
+                orient_name,
+                background=[("active", p["bg_hover"]), ("pressed", p["bg_select"])],
+            )
+
+    def _apply_report_tags(self, p):
+        if not hasattr(self, "report_output") or not self.report_output.winfo_exists():
+            return
+        self.report_output.tag_config("search_match", background=p["search_match_bg"], foreground=p["search_match_fg"])
+        self.report_output.tag_config("search_current", background=p["search_curr_bg"], foreground=p["search_curr_fg"])
+        for tag_name in ("jump_gateway", "jump_suspicious", "jump_proxy", "jump_ssl", "jump_domain", "jump_password"):
+            self.report_output.tag_config(tag_name, foreground=p["fg_jump"], underline=True)
+        self.report_output.tag_config("bold", font=("Consolas", 10, "bold"), foreground=p["fg_primary"])
+        self.report_output.tag_config("pass_green", foreground=p["fg_pass"], font=("Consolas", 10, "bold"))
+        self.report_output.tag_config("fail_red", foreground=p["fg_fail"], font=("Consolas", 10, "bold"))
+        self.report_output.tag_config("na_gray", foreground=p["fg_na"], font=("Consolas", 10))
+        self.report_output.tag_config("detected_purple", foreground=p["fg_detected"], font=("Consolas", 10, "bold"))
+        self.report_output.tag_config("moredata", foreground=p["fg_primary"], font=("TkDefaultFont", 11, "bold"))
+        self.report_output.tag_config("bold_ascii", font=("Consolas", 14, "bold"), foreground=p["fg_primary"])
+        self.report_output.tag_config("normal_ascii", font=("Consolas", 10), foreground=p["fg_primary"])
+        self.report_output.tag_config("normal_text", font=("Segoe UI", 10), foreground=p["fg_primary"])
+        self.report_output.tag_config("audit_progress", font=("Segoe UI", 14, "bold"), foreground=p["fg_primary"])
+        self.report_output.tag_config("host_pulse", font=("Consolas", 10), foreground=p["fg_host_pulse"])
+        self.report_output.tag_config("pulse_active", font=("Consolas", 10, "bold"), foreground=p["fg_pass"])
+        self.report_output.tag_config("pulse_inactive", font=("Consolas", 10, "bold"), foreground=p["fg_fail"])
+        self.report_output.tag_config("pulse_high", font=("Consolas", 10, "bold"), foreground=p["fg_high"])
+        self.report_output.tag_config("pulse_pwd_bold", font=("Consolas", 10, "bold"), foreground=p["fg_host_pulse"])
+        self.report_output.tag_config("pulse_pwd_strong", font=("Consolas", 10, "bold"), foreground=p["fg_pass"])
+        self.report_output.tag_config("pulse_pwd_moderate", font=("Consolas", 10, "bold"), foreground=p["fg_warn"])
+        self.report_output.tag_config("pulse_pwd_weak", font=("Consolas", 10, "bold"), foreground=p["fg_fail"])
+        self.report_output.tag_config("download_link", foreground=p["fg_link"], underline=True)
+
+    def apply_theme(self, mode):
+        """Apply 'dark' or 'light' theme live to the entire main window and sync utilities."""
+        self._theme_mode = "light" if str(mode).strip().lower() == "light" else "dark"
+        set_theme_mode(self._theme_mode)
+        p = self._palette()
+        is_dark = self._theme_mode == "dark"
+
+        # Root window & native title bar
+        self.configure(bg=p["bg_chrome"])
+        _apply_dark_titlebar(self, dark=is_dark)
+
+        # Toolbar icons, frames, buttons, labels, divider
+        icons = self._toolbar_icons_by_mode[self._theme_mode]
+        self.speed_icon   = icons["speed"]
+        self.network_icon = icons["network"]
+        self.lan_icon       = icons["lan"]
+        self.wifi_icon      = icons["wifi"]
+        self.filecheck_icon = icons["filecheck"]
+        self.run_icon       = icons["run"]
+        self.txt_icon     = icons["txt"]
+        self.traf_icon    = icons["traf"]
+        self.home_icon    = icons["home"]
+        self.about_icon   = icons["about"]
+        self.menu_icon    = icons["menu"]
+        self.toggle_icon  = icons["toggle"]
+
+        self._toolbar_frame.configure(bg=p["bg_chrome"])
+        self._toolbar_divider.configure(bg=p["border"])
+        for frame in self._toolbar_item_frames:
+            frame.configure(bg=p["bg_chrome"])
+        self._set_toolbar_locked(getattr(self, "_toolbar_locked", False))
+        self.theme_label.configure(text="Light" if is_dark else "Dark")
+
+        # Score frame & any active labels inside it
+        if hasattr(self, "score_frame") and self.score_frame.winfo_exists():
+            self.score_frame.configure(bg=p["bg_chrome"])
+            for w in self.score_frame.winfo_children():
+                try:
+                    w.configure(bg=p["bg_chrome"])
+                    if isinstance(w, tk.Label):
+                        w.configure(fg=p["fg_primary"])
+                    for sub in w.winfo_children():
+                        sub.configure(bg=p["bg_chrome"])
+                        if isinstance(sub, tk.Label):
+                            sub.configure(fg=p["fg_primary"])
+                except tk.TclError:
+                    pass
+
+        # Menus
+        for m in (
+            getattr(self, "menu_popup", None),
+            getattr(self, "report_menu", None),
+            getattr(self, "subnode_menu", None),
+            getattr(self, "root_menu", None),
+        ):
+            if m is not None:
+                try:
+                    m.configure(
+                        bg=p["menu_bg"],
+                        fg=p["fg_primary"],
+                        activebackground=p["menu_active_bg"],
+                        activeforeground=p["menu_active_fg"],
+                    )
+                except tk.TclError:
+                    pass
+
+        # Status bar
+        if hasattr(self, "_status_divider"):
+            self._status_divider.configure(bg=p["border"])
+        if hasattr(self, "_status_label"):
+            self._status_label.configure(
+                bg=p["bg_status"],
+                fg=p["fg_muted"] if is_dark else p["fg_primary"],
+                relief=p["status_relief"],
+                bd=p["status_bd"],
+            )
+
+        # Layout chrome frames & paned windows
+        for widget in (
+            getattr(self, "_paned", None),
+            getattr(self, "_left_frame", None),
+            getattr(self, "_right_frame", None),
+            getattr(self, "_right_paned", None),
+            getattr(self, "_report_frame", None),
+            getattr(self, "_report_header", None),
+            getattr(self, "_search_controls", None),
+            getattr(self, "_log_frame", None),
+        ):
+            if widget is not None:
+                widget.configure(bg=p["bg_chrome"])
+
+        if hasattr(self, "_report_title_label"):
+            self._report_title_label.configure(bg=p["bg_chrome"], fg=p["fg_primary"])
+        if hasattr(self, "_log_title_label"):
+            self._log_title_label.configure(bg=p["bg_chrome"], fg=p["fg_primary"])
+        if hasattr(self, "_search_label"):
+            self._search_label.configure(bg=p["bg_chrome"], fg=p["fg_muted"])
+        if hasattr(self, "report_search_count"):
+            self.report_search_count.configure(bg=p["bg_chrome"], fg=p["fg_muted"])
+        if hasattr(self, "report_search_entry"):
+            self.report_search_entry.configure(
+                bg=p["bg_surface"],
+                fg=p["fg_primary"],
+                insertbackground=p["fg_primary"],
+                disabledbackground=p["bg_locked"],
+                disabledforeground=p["fg_muted"],
+                highlightbackground=p["border"],
+                highlightcolor=p["fg_link"],
+            )
+        for btn in (
+            getattr(self, "report_search_prev_btn", None),
+            getattr(self, "report_search_next_btn", None),
+            getattr(self, "report_search_clear_btn", None),
+        ):
+            if btn is not None:
+                btn.configure(
+                    bg=p["bg_control"],
+                    fg=p["fg_primary"],
+                    activebackground=p["bg_hover"],
+                    activeforeground=p["fg_primary"],
+                    disabledforeground=p["fg_muted"],
+                    relief=p["btn_relief"],
+                    bd=p["btn_bd"],
+                )
+
+        # Scrolled text boxes (Report & Console)
+        for box, txt in (
+            (getattr(self, "_report_box", None), getattr(self, "report_output", None)),
+            (getattr(self, "_console_box", None), getattr(self, "console_output", None)),
+        ):
+            if box is not None:
+                box.configure(bg=p["border"], highlightbackground=p["border"], highlightcolor=p["border"])
+                if hasattr(box, "_inner"):
+                    box._inner.configure(bg=p["bg_surface"])
+            if txt is not None:
+                txt.configure(
+                    bg=p["bg_surface"],
+                    fg=p["fg_primary"],
+                    insertbackground=p["fg_primary"],
+                    selectbackground=p["bg_select"],
+                    selectforeground=p["fg_select"],
+                )
+
+        # ttk Treeview + Scrollbar styles
+        self._apply_ttk_theme_styles(p)
+
+        # Tree icons & locked tag
+        if hasattr(self, "_tree_icons_by_mode"):
+            self.tree_icons = self._tree_icons_by_mode[self._theme_mode]
+            if hasattr(self, "tree") and hasattr(self, "_tree_root_nodes"):
+                for iid, icon_key in self._tree_root_nodes:
+                    try:
+                        self.tree.item(iid, image=self.tree_icons[icon_key])
+                    except tk.TclError:
+                        pass
+                self.tree.tag_configure("locked", background=p["bg_locked"], foreground=p["fg_muted"])
+
+        # Report text tags
+        self._apply_report_tags(p)
+
+        # Propagate live theme change to any open TrafficFlow / LanScanner windows
+        self._notify_tool_procs_theme(self._theme_mode)
 
     # --- Update score label in toolbar ---
     def update_score_label(self):
@@ -2009,29 +2767,30 @@ class OpSecGUI(tk.Tk):
         hostname = getattr(self, "hostname", "Unknown Host")
 
         if score is not None and verdict is not None:
+            p = self._palette()
 
             # clear previous labels
             for widget in self.score_frame.winfo_children():
                 widget.destroy()
 
             # Inner frame to hold the labels and center them
-            inner_frame = tk.Frame(self.score_frame, bg="#F0F0F0")
+            inner_frame = tk.Frame(self.score_frame, bg=p["bg_chrome"])
             inner_frame.pack(expand=True, anchor="center")
 
             # Labels
             tk.Label(
                 inner_frame,
                 text="",
-                bg="#F0F0F0",
-                fg="black",
+                bg=p["bg_chrome"],
+                fg=p["fg_primary"],
                 font=("Segoe UI", 14, "bold")
             ).pack(side="left")
             
             tk.Label(
                 inner_frame,
                 text=f"",
-                bg="#F0F0F0",
-                fg="black",
+                bg=p["bg_chrome"],
+                fg=p["fg_primary"],
                 font=("Segoe UI", 14, "bold")
             ).pack(side="left")
 
@@ -2041,21 +2800,29 @@ class OpSecGUI(tk.Tk):
 
     # --- Status bar ---
     def _build_status_bar(self):
+        p = self._palette()
         self.status_var = tk.StringVar()
         self.status_var.set("Ready")
-        status = tk.Label(
+        self._status_divider = tk.Frame(self, height=1, bg=p["border"])
+        self._status_divider.pack(side="bottom", fill="x")
+        self._status_label = tk.Label(
             self,
             textvariable=self.status_var,
-            bd=1,
-            relief="sunken",
+            bd=p["status_bd"],
+            relief=p["status_relief"],
             anchor="w",
-            bg="#F0F0F0",
-            fg="black"
+            padx=8,
+            pady=3,
+            bg=p["bg_status"],
+            fg=p["fg_muted"] if self._theme_mode == "dark" else p["fg_primary"],
+            font=("Segoe UI", 9),
         )
-        status.pack(side="bottom", fill="x")
+        self._status_label.pack(side="bottom", fill="x")
 
     # --- Build Layout ---
     def _build_layout(self):
+        p = self._palette()
+
         # --- Helper to lock PanedWindow sashes ---
         def disable_pane_drag(paned):
             def block_sash(event):
@@ -2064,26 +2831,19 @@ class OpSecGUI(tk.Tk):
             paned.bind("<B1-Motion>", block_sash)  
         
         # PanedWindow fills the remaining space above the status bar
-        paned = tk.PanedWindow(self, orient="horizontal", bg="#F0F0F0", bd=1, relief="groove")
+        paned = tk.PanedWindow(self, orient="horizontal", bg=p["bg_chrome"], bd=0, relief="flat", sashwidth=4)
         paned.pack(fill="both", expand=True)
+        self._paned = paned
 
         # Left frame (tree + search)
-        left = tk.Frame(paned, bg="#F0F0F0", bd=0, relief="flat")
+        left = tk.Frame(paned, bg=p["bg_chrome"], bd=0, relief="flat")
         paned.add(left, minsize=250)
+        self._left_frame = left
 
-        # --- Treeview style ---
-        style = ttk.Style()
-        style.theme_use('clam')
+        # --- Treeview & Scrollbar styles ---
+        self._apply_ttk_theme_styles(p)
 
-        style.configure(
-            "Treeview",
-            background="#FFFFFF",      # ✅ normal rows
-            fieldbackground="#FFFFFF", # ✅ background when no data
-            foreground="black",        # ✅ text color
-            rowheight=24,
-            font=("Segoe UI", 10)
-        )
-
+        style = ttk.Style(self)
         style.layout("Treeview.Item", [
             ('Treeitem.padding', {
                 'sticky': 'nswe',
@@ -2100,45 +2860,80 @@ class OpSecGUI(tk.Tk):
         self.tree.pack(fill="both", expand=True, padx=6, pady=6)
 
         # Right frame
-        right = tk.Frame(paned, bg="#F0F0F0", bd=0, relief="flat")  # bd=4 makes it thicker
+        right = tk.Frame(paned, bg=p["bg_chrome"], bd=0, relief="flat")
         paned.add(right)
+        self._right_frame = right
 
-        right_paned = tk.PanedWindow(right, orient="vertical", bg="#F0F0F0")
+        right_paned = tk.PanedWindow(right, orient="vertical", bg=p["bg_chrome"], bd=0, relief="flat", sashwidth=4)
         right_paned.pack(fill="both", expand=True)
+        self._right_paned = right_paned
 
         disable_pane_drag(paned)
 
         # Report area
-        report_frame = tk.Frame(right_paned, bg="#F0F0F0")
-        report_header = tk.Frame(report_frame, bg="#F0F0F0")
+        report_frame = tk.Frame(right_paned, bg=p["bg_chrome"])
+        self._report_frame = report_frame
+        report_header = tk.Frame(report_frame, bg=p["bg_chrome"])
         report_header.pack(fill="x", padx=8, pady=(4, 0))
-        tk.Label(report_header, text="Report", bg="#F0F0F0", fg="black", font=("Segoe UI", 10, "bold")).pack(side="left")
+        self._report_header = report_header
+        self._report_title_label = tk.Label(report_header, text="Report", bg=p["bg_chrome"], fg=p["fg_primary"], font=("Segoe UI", 10, "bold"))
+        self._report_title_label.pack(side="left")
 
         # Report search bar
         self._report_search_matches = []
         self._report_search_index = -1
         self.report_search_var = tk.StringVar()
 
-        search_controls = tk.Frame(report_header, bg="#F0F0F0")
+        search_controls = tk.Frame(report_header, bg=p["bg_chrome"])
         search_controls.pack(side="right")
-        tk.Label(search_controls, text="Search:", bg="#F0F0F0", fg="#333333", font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
-        self.report_search_entry = tk.Entry(search_controls, textvariable=self.report_search_var, width=24, font=("Segoe UI", 9))
+        self._search_controls = search_controls
+        self._search_label = tk.Label(search_controls, text="Search:", bg=p["bg_chrome"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._search_label.pack(side="left", padx=(0, 4))
+        self.report_search_entry = tk.Entry(
+            search_controls,
+            textvariable=self.report_search_var,
+            width=24,
+            font=("Segoe UI", 9),
+            bg=p["bg_surface"],
+            fg=p["fg_primary"],
+            insertbackground=p["fg_primary"],
+            disabledbackground=p["bg_locked"],
+            disabledforeground=p["fg_muted"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            highlightcolor=p["fg_link"],
+        )
         self.report_search_entry.pack(side="left")
-        self.report_search_count = tk.Label(search_controls, text="", bg="#F0F0F0", fg="#555555", font=("Segoe UI", 9), width=7, anchor="e")
+        self.report_search_count = tk.Label(search_controls, text="", bg=p["bg_chrome"], fg=p["fg_muted"], font=("Segoe UI", 9), width=7, anchor="e")
         self.report_search_count.pack(side="left", padx=(4, 2))
-        self.report_search_prev_btn = tk.Button(search_controls, text="▲", command=self._report_search_prev, font=("Segoe UI", 8), padx=5, pady=0, relief="groove")
+        search_btn_opts = dict(
+            font=("Segoe UI", 8),
+            padx=5,
+            pady=0,
+            bg=p["bg_control"],
+            fg=p["fg_primary"],
+            activebackground=p["bg_hover"],
+            activeforeground=p["fg_primary"],
+            disabledforeground=p["fg_muted"],
+            relief=p["btn_relief"],
+            bd=p["btn_bd"],
+        )
+        self.report_search_prev_btn = tk.Button(search_controls, text="▲", command=self._report_search_prev, **search_btn_opts)
         self.report_search_prev_btn.pack(side="left", padx=(2, 1))
-        self.report_search_next_btn = tk.Button(search_controls, text="▼", command=self._report_search_next, font=("Segoe UI", 8), padx=5, pady=0, relief="groove")
+        self.report_search_next_btn = tk.Button(search_controls, text="▼", command=self._report_search_next, **search_btn_opts)
         self.report_search_next_btn.pack(side="left", padx=(1, 1))
-        self.report_search_clear_btn = tk.Button(search_controls, text="✕", command=self._clear_report_search, font=("Segoe UI", 8), padx=5, pady=0, relief="groove")
+        self.report_search_clear_btn = tk.Button(search_controls, text="✕", command=self._clear_report_search, **search_btn_opts)
         self.report_search_clear_btn.pack(side="left", padx=(1, 0))
 
-        self.report_output = scrolledtext.ScrolledText(report_frame, wrap=tk.WORD, font=("Consolas", 10), fg="black", bg="#FFFFFF")
-        self.report_output.pack(fill="both", expand=True, padx=8, pady=(6,4))
-        self.report_output.tag_config("search_match", background="#FFF59D", foreground="black")
-        self.report_output.tag_config("search_current", background="#FFA726", foreground="black")
+        self._report_box, self.report_output = _create_dark_scrolled_text(
+            report_frame, horiz_scroll=False, palette=p, wrap=tk.WORD, font=("Consolas", 10)
+        )
+        self._report_box.pack(fill="both", expand=True, padx=8, pady=(6, 4))
+        self.report_output.tag_config("search_match", background=p["search_match_bg"], foreground=p["search_match_fg"])
+        self.report_output.tag_config("search_current", background=p["search_curr_bg"], foreground=p["search_curr_fg"])
         self.report_output.config(state="disabled")  # Make read-only
-        right_paned.add(report_frame, minsize=530)
+        right_paned.add(report_frame, minsize=535)
 
         self.report_search_var.trace_add("write", lambda *_: self._refresh_report_search(scroll=True))
         self.report_search_entry.bind("<Return>", self._report_search_next)
@@ -2157,7 +2952,7 @@ class OpSecGUI(tk.Tk):
             ("jump_password", "Password_Policy"),
         ]
         for tag_name, target_key in jump_links:
-            self.report_output.tag_config(tag_name, foreground="black", underline=True)
+            self.report_output.tag_config(tag_name, foreground=p["fg_jump"], underline=True)
             self.report_output.tag_bind(
                 tag_name, "<Button-1>", lambda e, k=target_key: self._jump_to_node(k)
             )
@@ -2174,7 +2969,14 @@ class OpSecGUI(tk.Tk):
             return "break"
 
         # --- Add right-click context menu to report ---
-        self.report_menu = tk.Menu(self.report_output, tearoff=0)
+        self.report_menu = tk.Menu(
+            self.report_output,
+            tearoff=0,
+            bg=p["menu_bg"],
+            fg=p["fg_primary"],
+            activebackground=p["menu_active_bg"],
+            activeforeground=p["menu_active_fg"],
+        )
         self.report_menu.add_command(label="Copy", command=lambda: self._copy_report_text())
         self.report_menu.add_command(label="Select All", command=_select_all_report_text)
 
@@ -2199,10 +3001,14 @@ class OpSecGUI(tk.Tk):
         self._copy_report_text = _copy_report_text  # save method
 
         # Console/log area
-        log_frame = tk.Frame(right_paned, bg="#F0F0F0")
-        tk.Label(log_frame, text="Console / Logs", bg="#F0F0F0", fg="black", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=8)
-        self.console_output = scrolledtext.ScrolledText(log_frame, wrap=tk.NONE, height=12, font=("Segoe UI", 10), fg="black", bg="#FFFFFF")
-        self.console_output.pack(fill="both", expand=True, padx=8, pady=(4,8))
+        log_frame = tk.Frame(right_paned, bg=p["bg_chrome"])
+        self._log_frame = log_frame
+        self._log_title_label = tk.Label(log_frame, text="Console / Logs", bg=p["bg_chrome"], fg=p["fg_primary"], font=("Segoe UI", 10, "bold"))
+        self._log_title_label.pack(anchor="w", padx=8)
+        self._console_box, self.console_output = _create_dark_scrolled_text(
+            log_frame, horiz_scroll=True, palette=p, wrap=tk.NONE, height=12, font=("Segoe UI", 10)
+        )
+        self._console_box.pack(fill="both", expand=True, padx=8, pady=(4, 8))
         self.console_output.config(state="disabled")  # Make read-only
         right_paned.add(log_frame, minsize=150)
         
@@ -2339,13 +3145,28 @@ class OpSecGUI(tk.Tk):
                 except tk.TclError:
                     pass
 
+        p = self._palette()
         # Menu for sub-nodes
-        self.subnode_menu = tk.Menu(self, tearoff=0)
+        self.subnode_menu = tk.Menu(
+            self,
+            tearoff=0,
+            bg=p["menu_bg"],
+            fg=p["fg_primary"],
+            activebackground=p["menu_active_bg"],
+            activeforeground=p["menu_active_fg"],
+        )
         self.subnode_menu.add_command(label="Run Check")  # command set dynamically below
         self.subnode_menu.add_command(label="Export Node", command=self._export_node_txt)
 
         # Menu for root nodes
-        self.root_menu = tk.Menu(self, tearoff=0)
+        self.root_menu = tk.Menu(
+            self,
+            tearoff=0,
+            bg=p["menu_bg"],
+            fg=p["fg_primary"],
+            activebackground=p["menu_active_bg"],
+            activeforeground=p["menu_active_fg"],
+        )
         self.root_menu.add_command(label="Expand", command=lambda: self._expand_collapse_root(True))
         self.root_menu.add_command(label="Collapse", command=lambda: self._expand_collapse_root(False))
 
@@ -2399,14 +3220,30 @@ class OpSecGUI(tk.Tk):
             self._expand_collapse_subtree(child, expand)
 
     def _load_tree_icons(self):
-        self.tree_icons = {
-            "windows": tk.PhotoImage(file=resource_path("icons/x_windows.png")),
-            "computer": tk.PhotoImage(file=resource_path("icons/x_computer.png")),
-            "network": tk.PhotoImage(file=resource_path("icons/x_network.png")),
-            "security": tk.PhotoImage(file=resource_path("icons/x_security.png")),
-            "detection": tk.PhotoImage(file=resource_path("icons/x_search.png")),
-            "events": tk.PhotoImage(file=resource_path("icons/x_warning.png")),
+        tree_tint = (203, 213, 225)
+        icon_files = {
+            "windows": "icons/x_windows.png",
+            "computer": "icons/x_computer.png",
+            "network": "icons/x_network.png",
+            "security": "icons/x_security.png",
+            "detection": "icons/x_search.png",
+            "events": "icons/x_warning.png",
         }
+        self._tree_icons_by_mode = {"dark": {}, "light": {}}
+        for key, rel_path in icon_files.items():
+            full_path = resource_path(rel_path)
+            if not os.path.isfile(full_path):
+                alt_path = resource_path(rel_path.replace("icons/", "Icons/", 1))
+                if os.path.isfile(alt_path):
+                    full_path = alt_path
+            try:
+                self._tree_icons_by_mode["dark"][key] = _load_dark_icon(full_path, tint_rgb=tree_tint)
+                self._tree_icons_by_mode["light"][key] = tk.PhotoImage(file=full_path)
+            except Exception:
+                fallback = tk.PhotoImage(width=16, height=16)
+                self._tree_icons_by_mode["dark"][key] = fallback
+                self._tree_icons_by_mode["light"][key] = fallback
+        self.tree_icons = self._tree_icons_by_mode[self._theme_mode]
     
     def _populate_tree(self):
         # Category roots with example data
@@ -2467,6 +3304,15 @@ class OpSecGUI(tk.Tk):
             values=('events_info',),
             open=True
         )
+
+        self._tree_root_nodes = [
+            (hostname_node, "computer"),
+            (nodes['system'], "windows"),
+            (nodes['network'], "network"),
+            (nodes['security'], "security"),
+            (nodes['detection'], "detection"),
+            (nodes['events'], "events"),
+        ]
 
         # Function registry
         self.checks = [
@@ -2536,8 +3382,8 @@ class OpSecGUI(tk.Tk):
 
     # --- Ask Run Full Audit ---
     def ask_run_full_audit(self):
-        
-        prompt = tk.Toplevel(self)
+        p = self._palette()
+        prompt = tk.Toplevel(self, bg=p["bg_chrome"])
         prompt.withdraw()
 
         set_window_icon(prompt)
@@ -2556,7 +3402,15 @@ class OpSecGUI(tk.Tk):
         prompt.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
 
         msg_text = "Do you want to start the security audit now?\nIt may take a few minutes."
-        tk.Label(prompt, text=msg_text, font=("Segoe UI", 10), justify="center", wraplength=300).pack(pady=(16, 8))
+        tk.Label(
+            prompt,
+            text=msg_text,
+            font=("Segoe UI", 10),
+            bg=p["bg_chrome"],
+            fg=p["fg_primary"],
+            justify="center",
+            wraplength=300,
+        ).pack(pady=(16, 8))
 
         # --- Buttons ---
         def yes_action():
@@ -2566,11 +3420,21 @@ class OpSecGUI(tk.Tk):
         def no_action():
             prompt.destroy()
 
-        btn_frame = tk.Frame(prompt)
+        btn_frame = tk.Frame(prompt, bg=p["bg_chrome"])
         btn_frame.pack(pady=8)
-        tk.Button(btn_frame, text="Yes", width=6, command=yes_action).pack(side="left", padx=10)
-        tk.Button(btn_frame, text="No", width=6, command=no_action).pack(side="left", padx=10)
+        prompt_btn_opts = dict(
+            width=6,
+            bg=p["dialog_btn_bg"],
+            fg=p["fg_primary"],
+            activebackground=p["dialog_btn_active_bg"],
+            activeforeground=p["fg_primary"],
+            relief=p["dialog_btn_relief"],
+            bd=p["dialog_btn_bd"],
+        )
+        tk.Button(btn_frame, text="Yes", command=yes_action, **prompt_btn_opts).pack(side="left", padx=10)
+        tk.Button(btn_frame, text="No", command=no_action, **prompt_btn_opts).pack(side="left", padx=10)
 
+        _apply_dark_titlebar(prompt, dark=(self._theme_mode == "dark"))
         attach_native_modal(self, prompt)
         self.wait_window(prompt)
 
@@ -2738,11 +3602,12 @@ class OpSecGUI(tk.Tk):
                 self.report_output.delete("1.0", tk.END)
 
                 # Configure tags
-                self.report_output.tag_config("bold", font=("Consolas", 10, "bold"))
-                self.report_output.tag_config("pass_green", foreground="darkgreen", font=("Consolas", 10, "bold"))
-                self.report_output.tag_config("fail_red", foreground="red", font=("Consolas", 10, "bold"))
-                self.report_output.tag_config("na_gray", foreground="#64748B", font=("Consolas", 10))
-                self.report_output.tag_config("detected_purple", foreground="#A855F7", font=("Consolas", 10, "bold"))
+                p = self._palette()
+                self.report_output.tag_config("bold", font=("Consolas", 10, "bold"), foreground=p["fg_primary"])
+                self.report_output.tag_config("pass_green", foreground=p["fg_pass"], font=("Consolas", 10, "bold"))
+                self.report_output.tag_config("fail_red", foreground=p["fg_fail"], font=("Consolas", 10, "bold"))
+                self.report_output.tag_config("na_gray", foreground=p["fg_na"], font=("Consolas", 10))
+                self.report_output.tag_config("detected_purple", foreground=p["fg_detected"], font=("Consolas", 10, "bold"))
 
                 # Console header
                 self.console_output.config(state="normal")
@@ -2830,7 +3695,7 @@ class OpSecGUI(tk.Tk):
                         self.show_cached_result(key)
                     else:
                         self.report_output.insert(tk.END, 'Press "Enter" for More Data\n', "moredata")
-                        self.report_output.tag_configure("moredata", foreground="black", font=("TkDefaultFont", 11, "bold"))
+                        self.report_output.tag_configure("moredata", foreground=self._palette()["fg_primary"], font=("TkDefaultFont", 11, "bold"))
                 else:
                     self.report_output.insert(tk.END, "(No sub-items)\n")
 
@@ -3174,6 +4039,9 @@ class OpSecGUI(tk.Tk):
         try:
             if hasattr(self, "report_output") and self.report_output.winfo_exists():
                 self.report_output.tag_remove("host_pulse", "1.0", tk.END)
+                self.report_output.tag_remove("audit_progress_span", "1.0", tk.END)
+                if "audit_progress_pos" in self.report_output.mark_names():
+                    self.report_output.mark_unset("audit_progress_pos")
         except tk.TclError:
             pass
 
@@ -3218,36 +4086,49 @@ class OpSecGUI(tk.Tk):
         self.report_output.config(state="normal")
         self.report_output.delete("1.0", tk.END)
 
-        self.report_output.tag_config("bold_ascii", font=("Consolas", 14, "bold"))
-        self.report_output.tag_config("normal_ascii", font=("Consolas", 10))
-        self.report_output.tag_config("normal_text", font=("Segoe UI", 10))
-        self.report_output.tag_config("host_pulse", font=("Consolas", 10), foreground="#1E293B")
-        self.report_output.tag_config("pulse_active", font=("Consolas", 10, "bold"), foreground="darkgreen")
-        self.report_output.tag_config("pulse_inactive", font=("Consolas", 10, "bold"), foreground="red")
-        self.report_output.tag_config("pulse_high", font=("Consolas", 10), foreground="darkred")
-        self.report_output.tag_config("pulse_pwd_bold", font=("Consolas", 10, "bold"), foreground="#1E293B")
-        self.report_output.tag_config("pulse_pwd_strong", font=("Consolas", 10, "bold"), foreground="darkgreen")
-        self.report_output.tag_config("pulse_pwd_moderate", font=("Consolas", 10, "bold"), foreground="#B45309")
-        self.report_output.tag_config("pulse_pwd_weak", font=("Consolas", 10, "bold"), foreground="red")
+        p = self._palette()
+        self.report_output.tag_config("bold_ascii", font=("Consolas", 14, "bold"), foreground=p["fg_primary"])
+        self.report_output.tag_config("normal_ascii", font=("Consolas", 10), foreground=p["fg_primary"])
+        self.report_output.tag_config("normal_text", font=("Segoe UI", 10), foreground=p["fg_primary"])
+        self.report_output.tag_config("audit_progress", font=("Segoe UI", 14, "bold"), foreground=p["fg_primary"])
+        self.report_output.tag_config("host_pulse", font=("Consolas", 10), foreground=p["fg_host_pulse"])
+        self.report_output.tag_config("pulse_active", font=("Consolas", 10, "bold"), foreground=p["fg_pass"])
+        self.report_output.tag_config("pulse_inactive", font=("Consolas", 10, "bold"), foreground=p["fg_fail"])
+        self.report_output.tag_config("pulse_high", font=("Consolas", 10, "bold"), foreground=p["fg_high"])
+        self.report_output.tag_config("pulse_pwd_bold", font=("Consolas", 10, "bold"), foreground=p["fg_host_pulse"])
+        self.report_output.tag_config("pulse_pwd_strong", font=("Consolas", 10, "bold"), foreground=p["fg_pass"])
+        self.report_output.tag_config("pulse_pwd_moderate", font=("Consolas", 10, "bold"), foreground=p["fg_warn"])
+        self.report_output.tag_config("pulse_pwd_weak", font=("Consolas", 10, "bold"), foreground=p["fg_fail"])
 
         for line in self.SECUDITOR_LINES:
             self.report_output.insert("end", line + "\n", "bold_ascii")
 
         lines_to_insert = self.WELCOME_UPDATED if not self.version_check else self.WELCOME_OUTDATED
+        version_prefix = f"{self.APP_NAME} is "
         for line in lines_to_insert:
-            self.report_output.insert("end", line + "\n", "normal_text")
-            if self.version_check and self.download_url in line:
-                start_idx = f"{float(self.report_output.index('end')) - 2} + {line.find(self.download_url)} chars"
-                end_idx = f"{start_idx}+{len(self.download_url)}c"
-                self.report_output.tag_add("download_link", start_idx, end_idx)
-                self.report_output.tag_config("download_link", foreground="blue", underline=True)
-                self.report_output.tag_bind(
-                    "download_link",
-                    "<Button-1>",
-                    lambda e, url=self.download_url: webbrowser.open(
-                        url if _is_safe_download_url(url) else "https://secuditor.com"
-                    ),
-                )
+            if line.strip().startswith(version_prefix):
+                from tkinter import font as tkfont
+                ref_font = tkfont.Font(root=self, family="Segoe UI", size=10)
+                target_x = ref_font.measure(f" {self.APP_NAME} is Up to Date ✔️" + " " * 20)
+                self.report_output.tag_config("welcome_status_line", tabs=(target_x, "left"))
+                self.report_output.insert("end", line, ("normal_text", "welcome_status_line"))
+                self.report_output.mark_set("audit_progress_pos", "end-1c")
+                self.report_output.mark_gravity("audit_progress_pos", tk.LEFT)
+                self.report_output.insert("end", "\n", ("normal_text", "welcome_status_line"))
+            else:
+                self.report_output.insert("end", line + "\n", "normal_text")
+                if self.version_check and self.download_url in line:
+                    start_idx = f"{float(self.report_output.index('end')) - 2} + {line.find(self.download_url)} chars"
+                    end_idx = f"{start_idx}+{len(self.download_url)}c"
+                    self.report_output.tag_add("download_link", start_idx, end_idx)
+                    self.report_output.tag_config("download_link", foreground=p["fg_link"], underline=True)
+                    self.report_output.tag_bind(
+                        "download_link",
+                        "<Button-1>",
+                        lambda e, url=self.download_url: webbrowser.open(
+                            url if _is_safe_download_url(url) else self.WEBSITE_URL
+                        ),
+                    )
 
         if include_live_pulse:
             self.report_output.insert("end", self._format_host_pulse(), ("normal_ascii", "host_pulse"))
@@ -3259,6 +4140,42 @@ class OpSecGUI(tk.Tk):
 
         self.report_output.config(state="disabled")
         self._refresh_report_search(scroll=False)
+
+    def _set_audit_progress(self, pct=None):
+        """Update or clear the inline Full Audit progress indicator on the welcome screen."""
+        try:
+            if (
+                not self.winfo_exists()
+                or not hasattr(self, "report_output")
+                or not self.report_output.winfo_exists()
+            ):
+                return
+            if "audit_progress_pos" not in self.report_output.mark_names():
+                return
+
+            top_y = self.report_output.yview()[0]
+            prev_state = str(self.report_output.cget("state"))
+            self.report_output.config(state="normal")
+
+            existing = self.report_output.tag_ranges("audit_progress_span")
+            if existing:
+                self.report_output.delete(existing[0], existing[1])
+
+            if pct is not None:
+                p = self._palette()
+                self.report_output.tag_config("audit_progress", font=("Segoe UI", 14, "bold"), foreground=p["fg_primary"])
+                pos = self.report_output.index("audit_progress_pos")
+                self.report_output.insert(pos, "\t", ("normal_text", "welcome_status_line", "audit_progress_span"))
+                self.report_output.insert(
+                    f"{pos}+1c",
+                    f"Processing Security Data: {pct}%",
+                    ("audit_progress", "welcome_status_line", "audit_progress_span"),
+                )
+
+            self.report_output.config(state=prev_state)
+            self.report_output.yview_moveto(top_y)
+        except tk.TclError:
+            pass
 
     # --- Show cached result ---
     def show_cached_result(self, key):
@@ -3506,6 +4423,7 @@ class OpSecGUI(tk.Tk):
         self.resume_wrap_console_logging()
         self.set_busy_cursor()
         self.lock_main_widgets()
+        self._set_audit_progress(0)
                 
         stop_event = threading.Event()
         
@@ -3545,6 +4463,7 @@ class OpSecGUI(tk.Tk):
                     return
                 self.reset_cursor()      # <-- restore cursor
                 self.unlock_main_widgets()
+                self._set_audit_progress(None)
 
                 # restore Treeview selection
                 hostname_node = None
@@ -3675,29 +4594,11 @@ class OpSecGUI(tk.Tk):
                     except (tk.TclError, RuntimeError):
                         pass
 
-                    # Update toolbar progress label
+                    # Update welcome screen inline progress indicator
                     pct = int(i * 100 / total)
 
-                    def update_ui(p=pct):
-                        try:
-                            if not self.winfo_exists() or not self.score_frame.winfo_exists():
-                                return
-                            if not self.score_frame.winfo_ismapped():
-                                self.score_frame.pack(side="right", padx=(0, 140))
-                            for widget in self.score_frame.winfo_children():
-                                widget.destroy()
-                            tk.Label(
-                                self.score_frame,
-                                text=f"Processing Security Data: {p}%",
-                                bg="#F0F0F0",
-                                fg="black",
-                                font=("Segoe UI", 14, "bold")
-                            ).pack(side="left")
-                        except tk.TclError:
-                            pass
-
                     try:
-                        self.after(0, update_ui)
+                        self.after(0, lambda p=pct: self._set_audit_progress(p))
                     except (tk.TclError, RuntimeError):
                         pass
 
@@ -4014,8 +4915,8 @@ class OpSecGUI(tk.Tk):
     def generate_full_txt_report(self, selected_nodes=None):
 
         if selected_nodes is None:
-
-            win = tk.Toplevel(self)
+            p = self._palette()
+            win = tk.Toplevel(self, bg=p["bg_chrome"])
             win.withdraw()  # 👈 prevents ghost window
 
             # Keyboard shortcuts
@@ -4049,17 +4950,19 @@ class OpSecGUI(tk.Tk):
             tk.Label(
                 win,
                 text="Select nodes to include:\n(Summary report included by default)",
+                bg=p["bg_chrome"],
+                fg=p["fg_primary"],
                 font=("Segoe UI", 10, "bold")
             ).pack(pady=10)
 
             vars_dict = {}
 
-            container = tk.Frame(win)
+            container = tk.Frame(win, bg=p["bg_surface"])
             container.pack(fill="both", expand=True)
 
-            canvas = tk.Canvas(container)
-            scrollbar = tk.Scrollbar(container, orient="vertical", command=canvas.yview)
-            scroll_frame = tk.Frame(canvas)
+            canvas = tk.Canvas(container, bg=p["bg_surface"], highlightthickness=0, bd=0)
+            scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview, style="Dark.Vertical.TScrollbar")
+            scroll_frame = tk.Frame(canvas, bg=p["bg_surface"])
 
             scroll_frame.bind(
                 "<Configure>",
@@ -4077,12 +4980,22 @@ class OpSecGUI(tk.Tk):
                     continue
 
                 var = tk.BooleanVar(value=False)
-                tk.Checkbutton(scroll_frame, text=key, variable=var, anchor="w").pack(
+                tk.Checkbutton(
+                    scroll_frame,
+                    text=key,
+                    variable=var,
+                    anchor="w",
+                    bg=p["bg_surface"],
+                    fg=p["fg_primary"],
+                    selectcolor=p["bg_control"],
+                    activebackground=p["bg_surface"],
+                    activeforeground=p["fg_primary"],
+                ).pack(
                     fill="x", padx=10, pady=2
                 )
                 vars_dict[key] = var
 
-            bottom = tk.Frame(win, height=50)
+            bottom = tk.Frame(win, height=50, bg=p["bg_chrome"])
             bottom.pack(side="bottom", fill="x")
 
             def select_all():
@@ -4093,8 +5006,12 @@ class OpSecGUI(tk.Tk):
                 bottom,
                 text="Select All",
                 command=select_all,
-                bg="#F0F0F0",
-                fg="black",
+                bg=p["dialog_btn_bg"],
+                fg=p["fg_primary"],
+                activebackground=p["dialog_btn_active_bg"],
+                activeforeground=p["fg_primary"],
+                relief=p["dialog_btn_relief"],
+                bd=p["dialog_btn_bd"],
                 font=("Segoe UI", 10)
             ).pack(side="left", padx=(10, 5), pady=10)
 
@@ -4107,11 +5024,16 @@ class OpSecGUI(tk.Tk):
                 bottom,
                 text="Save Report",
                 command=export,
-                bg="#F0F0F0",
-                fg="black",
+                bg=p["dialog_btn_bg"],
+                fg=p["fg_primary"],
+                activebackground=p["dialog_btn_active_bg"],
+                activeforeground=p["fg_primary"],
+                relief=p["dialog_btn_relief"],
+                bd=p["dialog_btn_bd"],
                 font=("Segoe UI", 10)
             ).pack(side="right", padx=(5, 10), pady=10)
 
+            _apply_dark_titlebar(win, dark=(self._theme_mode == "dark"))
             attach_native_modal(self, win)  # 👈 show ONLY when fully ready
 
             return
@@ -4132,7 +5054,7 @@ class OpSecGUI(tk.Tk):
 
         # --- Header ---
         header_lines = [
-            f"Secuditor Lite {self.CURRENT_VERSION}\n",
+            f"{self.APP_NAME} {self.CURRENT_VERSION}\n",
         ]
         if timestamp is not None:
             header_lines.append(
@@ -4242,9 +5164,10 @@ class OpSecGUI(tk.Tk):
         self.generate_full_txt_report()
 
 def _parse_standalone_tool_args(argv):
-    """Parse optional --tool <name> and --parent-geom <WxH+X+Y> CLI flags."""
+    """Parse optional --tool <name>, --parent-geom <WxH+X+Y>, and --theme <dark|light> CLI flags."""
     tool_name = None
     parent_geom = None
+    theme_mode = _get_default_theme_mode()
     i = 0
     while i < len(argv):
         arg = str(argv[i])
@@ -4264,20 +5187,42 @@ def _parse_standalone_tool_args(argv):
             parent_geom = arg.split("=", 1)[1].strip()
             i += 1
             continue
+        if arg == "--theme" and i + 1 < len(argv):
+            theme_mode = str(argv[i + 1]).strip().lower()
+            i += 2
+            continue
+        if arg.startswith("--theme="):
+            theme_mode = arg.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
         i += 1
-    return tool_name, parent_geom
+    return tool_name, parent_geom, theme_mode
 
 
-def _run_standalone_tool(tool_name, parent_geom=None):
+def _run_standalone_tool(tool_name, parent_geom=None, theme_mode="light"):
     """Run TrafficFlow or LanScanner in a standalone Tk process (no OpSecGUI root)."""
+    set_theme_mode(theme_mode)
     if tool_name == "trafficflow":
         win = TrafficFlow(parent=None).run(parent_geom=parent_geom)
+        start_tool_theme_listener(win)
         win.mainloop()
         return 0
     if tool_name == "lanscanner":
         # Read-only load from local SQLite OUI cache (avoids concurrent DB writes with parent)
         load_oui_database()
         win = LanScanner(parent=None).run(parent_geom=parent_geom)
+        start_tool_theme_listener(win)
+        win.mainloop()
+        return 0
+    if tool_name == "wifiaudit":
+        load_oui_database()
+        win = WifiAuditor(parent=None).run(parent_geom=parent_geom)
+        start_tool_theme_listener(win)
+        win.mainloop()
+        return 0
+    if tool_name == "filecheck":
+        win = FileChecker(parent=None).run(parent_geom=parent_geom)
+        start_tool_theme_listener(win)
         win.mainloop()
         return 0
     return 2
@@ -4286,8 +5231,8 @@ def _run_standalone_tool(tool_name, parent_geom=None):
 # ===== MAIN =====
 # --- Run Program ---
 if __name__ == "__main__":
-    _tool_name, _parent_geom = _parse_standalone_tool_args(sys.argv[1:])
+    _tool_name, _parent_geom, _theme_mode = _parse_standalone_tool_args(sys.argv[1:])
     if _tool_name is not None:
-        sys.exit(_run_standalone_tool(_tool_name, parent_geom=_parent_geom))
+        sys.exit(_run_standalone_tool(_tool_name, parent_geom=_parent_geom, theme_mode=_theme_mode))
     app = OpSecGUI()
     app.mainloop()

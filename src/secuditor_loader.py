@@ -4,16 +4,119 @@ import contextlib
 import csv
 import hashlib
 import io
+import json
 import os
+import posixpath
 import re
 import sqlite3
+import sys
 import time
+from pathlib import Path
+from urllib.parse import urlparse, unquote
 
 import requests
 
-UPVER = "4.1"
+# ===== CENTRAL APP CONFIGURATION (data/configuration.json) =====
+_DEFAULT_CONFIG = {
+    "app": {
+        "name": "Secuditor Lite",
+        "version": "2.4.5",
+        "copyright": "Copyright © 2026 Menahem Levinski. All rights reserved.",
+        "default_theme": "light",
+    },
+    "links": {
+        "website_url": "https://secuditor.com",
+        "website_display": "www.secuditor.com",
+        "contact_email": "info@secuditor.com",
+        "privacy_policy_url": "https://github.com/secuditor/secuditor-lite/blob/main/PRIVACY.md",
+        "license_url": "https://github.com/secuditor/secuditor-lite/blob/main/LICENSE.txt",
+    },
+    "updates": {
+        "version_url": "https://updates.secuditor.com/version.json",
+        "oui_version_url": "https://updates.secuditor.com/oui-version.json",
+        "oui_csv_url": "https://updates.secuditor.com/oui.csv",
+        "oui_client_version": "4.5",
+    },
+}
 
-OUI_RESOURCE_URL = "https://updates.secuditor.com/oui-version.json"
+_ALLOWED_OUI_HOSTS = {"updates.secuditor.com", "secuditor.com", "www.secuditor.com"}
+_CONFIG_CACHE = None
+
+
+def _resolve_data_file(relative_path):
+    if hasattr(sys, "_MEIPASS"):
+        return os.path.join(sys._MEIPASS, relative_path)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), relative_path)
+
+
+def load_app_config(force_reload=False):
+    """Load data/configuration.json with safe built-in defaults on missing or malformed JSON."""
+    global _CONFIG_CACHE
+    if _CONFIG_CACHE is not None and not force_reload:
+        return _CONFIG_CACHE
+
+    merged = {sec: dict(vals) for sec, vals in _DEFAULT_CONFIG.items()}
+    cfg_path = _resolve_data_file(os.path.join("data", "configuration.json"))
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            for sec, defaults in _DEFAULT_CONFIG.items():
+                sec_data = raw.get(sec)
+                if isinstance(sec_data, dict):
+                    for key, default_val in defaults.items():
+                        val = sec_data.get(key)
+                        if isinstance(val, type(default_val)) and (not isinstance(val, str) or val.strip()):
+                            merged[sec][key] = val.strip() if isinstance(val, str) else val
+    except Exception:
+        pass
+
+    _CONFIG_CACHE = merged
+    return _CONFIG_CACHE
+
+
+def get_config_value(section, key, default=None):
+    """Return a validated value from data/configuration.json with built-in fallback."""
+    cfg = load_app_config()
+    sec_dict = cfg.get(section)
+    if isinstance(sec_dict, dict) and key in sec_dict:
+        return sec_dict[key]
+    fallback_sec = _DEFAULT_CONFIG.get(section, {})
+    if key in fallback_sec:
+        return fallback_sec[key]
+    return default
+
+
+def _is_safe_oui_url(url):
+    """Enforce HTTPS + allowlisted Secuditor host for OUI update URLs."""
+    if not isinstance(url, str):
+        return False
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in _ALLOWED_OUI_HOSTS:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        if parsed.port not in (None, 443):
+            return False
+    except ValueError:
+        return False
+    raw_path = parsed.path or ""
+    decoded = unquote(raw_path)
+    decoded_twice = unquote(decoded)
+    for candidate in (raw_path, decoded, decoded_twice):
+        if "\\" in candidate or ".." in candidate.split("/"):
+            return False
+    return bool(posixpath.normpath(decoded))
+
+
+_raw_oui_ver_url = get_config_value("updates", "oui_version_url", _DEFAULT_CONFIG["updates"]["oui_version_url"])
+_raw_oui_csv_url = get_config_value("updates", "oui_csv_url", _DEFAULT_CONFIG["updates"]["oui_csv_url"])
+
+UPVER = get_config_value("updates", "oui_client_version", _DEFAULT_CONFIG["updates"]["oui_client_version"])
+OUI_RESOURCE_URL = _raw_oui_ver_url if _is_safe_oui_url(_raw_oui_ver_url) else _DEFAULT_CONFIG["updates"]["oui_version_url"]
+OUI_CSV_URL = _raw_oui_csv_url if _is_safe_oui_url(_raw_oui_csv_url) else _DEFAULT_CONFIG["updates"]["oui_csv_url"]
 def _resolve_oui_db_path():
     """Return the OuiCache.db path under AppData\\Local\\Secuditor Lite\\Cache."""
     local_app_data = os.getenv("LOCALAPPDATA") or os.path.join(
@@ -76,7 +179,7 @@ def _read_resource (timeout=4):
     if not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
         raise ValueError("Invalid OUI SHA-256 in resource")
 
-    if url != "https://updates.secuditor.com/oui.csv":
+    if url != OUI_CSV_URL or not _is_safe_oui_url(url):
         raise ValueError("Unexpected OUI download URL")
 
     print(f"[+] OUI resource retrieved successfully (version {version}).")
@@ -118,29 +221,73 @@ def _parse_csv(content):
 
     return records
 
+def _get_programdata_oui_db_path():
+    """Return read-only shared fallback path under %ProgramData%\\Secuditor Lite\\Cache\\OuiCache.db."""
+    prog_data = os.getenv("ProgramData") or r"C:\ProgramData"
+    return os.path.join(prog_data, "Secuditor Lite", "Cache", "OuiCache.db")
+
+
+def _sqlite_readonly_uri(db_path):
+    """Build an SQLite file:...?mode=ro URI compatible with both local paths and Windows UNC shares."""
+    uri = Path(db_path).resolve().as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        # SQLite rejects file://server/share (invalid uri authority); UNC requires 4 slashes: file:////server/share
+        uri = "file:////" + uri[len("file://"):]
+    return uri + "?mode=ro"
+
+
+def _connect_readonly(db_path):
+    """Open an existing SQLite OUI database strictly read-only without running DDL or creating files."""
+    if not db_path or not os.path.isfile(db_path):
+        return None
+    return sqlite3.connect(_sqlite_readonly_uri(db_path), uri=True, timeout=5)
+
+
+def _iter_readonly_oui_paths():
+    """Yield primary per-user cache path followed by shared ProgramData fallback (deduplicated)."""
+    seen = set()
+    for path in (OUI_DB_PATH, _get_programdata_oui_db_path()):
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm not in seen:
+            seen.add(norm)
+            yield path
+
+
 def load_oui_cache():
-    """Load the current local vendor mapping. Never requires internet."""
-    try:
-        with contextlib.closing(_connect()) as conn:
-            with conn:
-                rows = conn.execute(
+    """Load the current local vendor mapping read-only. Never requires internet or write access."""
+    for db_path in _iter_readonly_oui_paths():
+        conn = None
+        try:
+            conn = _connect_readonly(db_path)
+            if conn is None:
+                continue
+            with contextlib.closing(conn) as ro_conn:
+                rows = ro_conn.execute(
                     "SELECT mac_prefix, vendor_name FROM oui_vendor"
                 ).fetchall()
-        return dict(rows)
-    except (sqlite3.Error, OSError):
-        return {}
+            if rows:
+                return dict(rows)
+        except (sqlite3.Error, OSError):
+            continue
+    return {}
 
 def get_oui_version():
-    """Return the cached version, or None if not initialized."""
-    try:
-        with contextlib.closing(_connect()) as conn:
-            with conn:
-                row = conn.execute(
+    """Return the cached version read-only, or None if not initialized."""
+    for db_path in _iter_readonly_oui_paths():
+        conn = None
+        try:
+            conn = _connect_readonly(db_path)
+            if conn is None:
+                continue
+            with contextlib.closing(conn) as ro_conn:
+                row = ro_conn.execute(
                     "SELECT value FROM oui_metadata WHERE key = 'version'"
                 ).fetchone()
-        return row[0] if row else None
-    except (sqlite3.Error, OSError):
-        return None
+            if row and row[0]:
+                return row[0]
+        except (sqlite3.Error, OSError):
+            continue
+    return None
 
 def update_oui_cache(timeout=8):
     """

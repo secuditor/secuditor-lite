@@ -112,8 +112,8 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 ## Getting Started – Windows Release
 
 ### 1️⃣ Download
-- #### [SecuditorLite_2.4.1.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.4.1/SecuditorLite_2.4.1.zip) (21.8 MB)
-- **SHA-256:** 8f5387e5f62a91aa67f17928cae9854c5cc33417c7e0ed43d9ddbb903571201c
+- #### [SecuditorLite_2.4.5.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.4.5/SecuditorLite_2.4.5.zip) (21.9 MB)
+- **SHA-256:** 4a241371db7a5b2e9eac403bd1b004358be3e4c49ab63dbc8f69b48aa7f87242
 
 ### 2️⃣ Extract & Run
 - Unzip the file
@@ -125,11 +125,14 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 - Keyboard arrow keys for navigating the categories table
 
 ### 4️⃣ Toolbar buttons (right to left):
-- Internet speedtest
-- NAT public IP
+- Internet Speed Test
+- NAT Status (public IP & DNS)
 - LAN Discovery module
+- Wi-Fi Security Analyzer module
 - Traffic Flow module
+- File Integrity Scanner module (Filescan)
 - Security Audit
+- Dark / Light Mode toggle
 - Export report
 - About
 - Home
@@ -183,7 +186,7 @@ Contributions, suggestions, and bug reports are welcome (please see our **[Contr
 
 ### Requirements
 
-- `Windows 10` or `Windows 11`
+- `Windows 10` / `Windows 11` or `Windows Server 2016` / `2019` / `2022` / `2025`
 - `Python 3.10` or later (tested with `Python 3.13.5`)
 
 
@@ -274,14 +277,16 @@ secuditor-lite/                       # Main repository root
 ├── img/                              # Documentation screenshots & logo
 │
 ├── src/                              # Application source code & assets
-│   ├── data/sec.json                 # Detection patterns, paths & CA/issuer lists
-│   ├── icons/                        # GUI & tree icons
+│   ├── data/
+│   │   ├── configuration.json        # Application metadata, links & update endpoints
+│   │   └── security.json             # Detection patterns, paths & CA/issuer lists
+│   ├── icons/                        # GUI toolbar (32×32) & tree icons
 │   ├── icon.ico                      # Application icon
 │   ├── secuditor_lite_main.py        # Main Tkinter GUI & scoring engine
 │   ├── secuditor_modules.py          # Windows system, security & update audits
 │   ├── secuditor_scanners.py         # SSL/TLS, proxy, process & path scanners
-│   ├── secuditor_utilities.py        # Traffic Flow, LAN Scanner, NAT & Speed Test
-│   └── secuditor_loader.py           # Local OUI SQLite cache updater
+│   ├── secuditor_utilities.py        # Traffic Flow, LAN, Wi-Fi, Filescan, NAT & Speed Test
+│   └── secuditor_loader.py           # Configuration & local OUI SQLite cache loader
 │
 ├── CHANGELOG.md                      # Project change log
 ├── CONTRIBUTING.md                   # Contribution guidelines

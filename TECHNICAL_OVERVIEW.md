@@ -1,4 +1,4 @@
-# Secuditor Lite 2.4.0 – Technical Overview
+# Secuditor Lite 2.4.5 – Technical Overview
 
 This document describes the internal architecture, execution flow, caching/threading model, scoring engine, external network dependencies, and security controls of **Secuditor Lite** (`src/`).
 
@@ -10,23 +10,24 @@ All runtime code lives in `src/`:
 
 | File | Primary Responsibility |
 | :--- | :--- |
-| `src/secuditor_lite_main.py` | Tkinter GUI (`OpSecGUI`), layout & search (`Ctrl+F`), welcome live telemetry timers, background worker orchestration, `_HybridSSLAdapter`, score calculation (`calculate_score_with_breakdown`), and TXT/log export. |
-| `src/secuditor_modules.py` | Core Windows diagnostic and audit classes: `SystemSettings`, `HardwareReport`, `InstalledApps`, `NetworkSettings`, `SharedFolders`, `GatewayDiscovery`, `SecuritySettings`, `RemoteAccessSettings`, `DomainSettings`, `PasswordPolicy`, `CredentialIntegrity`, `WindowsEvents`, `WindowsUpdates`, `check_ntlm_policy()`, and OS build lookups. |
-| `src/secuditor_scanners.py` | Threat and interception scanners (`SSLInspection`, `SuspiciousProxy`, `SensitivePaths`, `SuspiciousProcesses`, `WebBrowserScanner`), driven by `src/data/sec.json`. |
-| `src/secuditor_utilities.py` | Standalone toolbar diagnostic modules (`TrafficFlow`, `LanScanner` — launched as detached processes via `--tool trafficflow` / `--tool lanscanner`, `NetStatus`, `SpeedTest`), native Win32 modal helper (`attach_native_modal()` using `EnableWindow` + `transient` instead of Tk `grab_set()`), safe subprocess wrappers (`_system_exe`, `_safe_subproc_env`, `_run_check_output`), OUI loader bridge, and resource/icon helpers. |
-| `src/secuditor_loader.py` | OUI MAC-vendor cache manager (`OuiCache.db` in SQLite), remote metadata check, and SHA-256 verification for `oui.csv`. |
-| `src/data/sec.json` | JSON rule/config store containing `suspicious_cmd_patterns`, `suspicious_parents`, `suspicious_remote_ports`, `suspicious_executable_locations`, `system_path_prefixes`, `applications_path_prefixes`, `legit_network_applications`, `known_system_processes`, `special_system_pid`, `lolbins`, `sensitive_path_templates`, `default_copy_search`, `sensitive_patterns`, `webroot_sensitive_patterns`, `known_benign_files`, `legit_issuers`, `public_cas`, `browser_high_risk_permissions`, `browser_broad_host_patterns`, and `browser_insecure_flags`. |
-| `src/icons/` | 35×35 toolbar PNGs (`run`, `traf`, `lan`, `network`, `speed`, `menu`, `home`, `about`, `txt`), 16×16 category tree icons, and `secuditor_logo.png`. |
+| `src/secuditor_lite_main.py` | Tkinter GUI (`OpSecGUI`), Dark / Light theme engine, layout & search (`Ctrl+F`), welcome live telemetry timers, background worker orchestration, `_HybridSSLAdapter`, score calculation (`calculate_score_with_breakdown`), and TXT/log export. |
+| `src/secuditor_modules.py` | Core Windows diagnostic and audit classes: `SystemSettings`, `HardwareReport`, `InstalledApps`, `NetworkSettings`, `SharedFolders`, `GatewayDiscovery`, `SecuritySettings`, `RemoteAccessSettings`, `DomainSettings`, `PasswordPolicy`, `CredentialIntegrity`, `WindowsEvents`, `WindowsUpdates`, `check_ntlm_policy()`, and OS/Server/DC build lookups. |
+| `src/secuditor_scanners.py` | Threat and interception scanners (`SSLInspection`, `SuspiciousProxy`, `SensitivePaths`, `SuspiciousProcesses`, `WebBrowserScanner`), driven by `src/data/security.json`. |
+| `src/secuditor_utilities.py` | Standalone toolbar diagnostic modules (`TrafficFlow` with hybrid ETW `_EtwNetworkCapture` + `psutil`, `LanScanner`, `WifiAuditor`, `FileChecker` — launched as detached processes via `--tool trafficflow` / `--tool lanscanner` / `--tool wifiaudit` / `--tool filecheck`, plus `NetStatus` and `SpeedTest`), Dark/Light theme sync listener, native Win32 modal helper (`attach_native_modal()` using `EnableWindow` + `transient` instead of Tk `grab_set()`), shadow-admin detection (`is_shadow_admin_profile()`), safe subprocess wrappers (`_system_exe`, `_safe_subproc_env`, `_run_check_output`), OUI loader bridge, and resource/icon helpers. |
+| `src/secuditor_loader.py` | Central configuration loader (`src/data/configuration.json`) and OUI MAC-vendor cache manager (`OuiCache.db` in SQLite with strictly read-only URI access + `%ProgramData%` fallback), remote metadata check, and SHA-256 verification for `oui.csv`. |
+| `src/data/configuration.json` | Application metadata (`name`, `version`, `copyright`, `default_theme`), external links, and update/OUI resource endpoints. |
+| `src/data/security.json` | JSON rule/config store containing `suspicious_cmd_patterns`, `suspicious_parents`, `suspicious_remote_ports`, `suspicious_executable_locations`, `system_path_prefixes`, `applications_path_prefixes`, `legit_network_applications`, `known_system_processes`, `special_system_pid`, `lolbins`, `sensitive_path_templates`, `default_copy_search`, `sensitive_patterns`, `webroot_sensitive_patterns`, `known_benign_files`, `legit_issuers`, `public_cas`, `browser_high_risk_permissions`, `browser_broad_host_patterns`, and `browser_insecure_flags`. |
+| `src/icons/` | 32×32 RGBA toolbar PNGs (`run`, `filecheck`, `traf`, `wifi`, `lan`, `network`, `speed`, `menu`, `home`, `about`, `txt`, `toggle`), 16×16 category tree icons, and `secuditor_logo.png`. |
 
 ---
 
 ## 2. Execution Flow & Threading Model
 
 ### Application Startup (`OpSecGUI.__init__`)
-1. Hardens DLL search order on Windows via `ctypes.windll.kernel32.SetDllDirectoryW("")` without breaking PyInstaller `_MEIPASS`.
-2. Loads local `OuiCache.db` immediately and launches a daemon thread (`OUI-Update`) to check for OUI CSV updates (`secuditor_loader.update_oui_cache()`).
+1. Hardens DLL search order on Windows via `ctypes.windll.kernel32.SetDllDirectoryW("")` without breaking PyInstaller `_MEIPASS`, and loads Win32 APIs via private System32-pinned `ctypes.WinDLL` instances with explicit 64-bit/ARM64-safe `argtypes`/`restype`.
+2. Loads local `OuiCache.db` read-only immediately and launches a daemon thread (`OUI-Update`) to check for OUI CSV updates (`secuditor_loader.update_oui_cache()`).
 3. Checks reachability to `https://secuditor.com`, initializes real-time logging under `%LOCALAPPDATA%\Secuditor Lite\Logs`, and triggers a non-blocking internet status check (`check_and_store_internet`).
-4. Fetches `https://updates.secuditor.com/version.json` to compare against `CURRENT_VERSION = "2.4.1"`.
+4. Fetches `https://updates.secuditor.com/version.json` to compare against `CURRENT_VERSION` loaded from `src/data/configuration.json` (`"2.4.5"`).
 5. Seeds `psutil.cpu_percent(interval=None)` and triggers `_start_welcome_probe()`.
 
 ### Welcome Screen Live Telemetry
@@ -76,15 +77,15 @@ When the welcome view is active (`host_pulse` tag present):
 - **Classification:** Validates SANs/CN with RFC 6125 label-safe wildcard matching, RDN token-boundary matching (`O`, `CN`, `OU`) against `public_cas` and `legit_issuers`, signature hash (`md5`/`sha1`), key strength (`RSA`/`ECC`/`Ed25519`/`Ed448`), and lifetime (`<= 825` days) to classify into `Not Detected`, `Likely Legitimate`, `Suspicious`, or `Unknown`, rendered alongside a wrapped ASCII flow diagram.
 
 ### Scanners (`secuditor_scanners.py`)
-- **`SuspiciousProxy`:** Inspects WinINet (`Internet Settings`), WinHTTP (`netsh winhttp show proxy`), `Proxy*` environment variables, `netsh interface portproxy`, and maps local proxy ports back to owning PIDs/processes to flag SOCKS/Tor ports (`9050`, `9150`) and local MITM/tunnel binaries (`chisel`, `ngrok`, `mitmdump`, `fiddler`, `burpsuite`, etc.).
-- **`SuspiciousProcesses`:** Scores active processes (`RISK_THRESHOLD = 60`) using system-path vs impersonation verification, `Get-AuthenticodeSignature` validation, parent-child rules (including core OS parent-tree rules with PID-reuse `create_time` validation), token-boundary regex command-line matching, `VirtualQueryEx` private executable memory indicators (`PAGE_EXECUTE_*`), unverified DLL/module anomaly checks, 1 MB byte entropy (`>= 7.5`), small unverified binaries (`< 50 KB`), deleted/ghost executables on disk, NTFS Alternate Data Stream (ADS) execution, system process typosquatting / double extensions, Mark-of-the-Web (`Zone.Identifier` ZoneId 3/4), hidden/system-attributed binaries outside Windows, removable-drive execution, persistence detection (locale-independent XML `schtasks /query /xml ONE`, 64/32-bit `HKLM` / `HKCU` `Run` keys, IFEO `Debugger`, Startup folders including `.lnk` targets, `RunOnce`, `Winlogon`, and admin-gated WMI `root\subscription` consumers), network direction/multi-port/multi-peer/clipboard correlation, and LOLBin checks.
-- **`SensitivePaths`:** Scans sensitive system, database, webroot (`webroot_sensitive_patterns`), and `.rdp` paths using SID-based ACL inspection, Windows hidden-file attribute checks, symlink/junction guards, benign-file filtering, and category/severity tagging.
-- **`WebBrowserScanner`:** Read-only audit across 7 installed Windows browsers (Brave, Chrome, Edge, Firefox, Opera, Opera GX, Vivaldi) inspecting security policies/flags, installed extensions, update endpoints, and site/privacy permissions without reading saved passwords, cookies, history, or bookmarks.
+- **`SuspiciousProxy`:** Inspects WinINet (`Internet Settings`), native locale-independent WinHTTP (`winhttp.dll!WinHttpGetDefaultProxyConfiguration` + `netsh winhttp show advproxy`), `Proxy*` environment variables, `netsh interface portproxy`, and maps local proxy ports back to owning PIDs/processes (with native `WinVerifyTrust` signature checks) to flag SOCKS/Tor ports (`9050`, `9150`) and local MITM/tunnel binaries (`chisel`, `ngrok`, `mitmdump`, `fiddler`, `burpsuite`, etc.).
+- **`SuspiciousProcesses`:** Scores active processes (`RISK_THRESHOLD = 60`) using system-path vs impersonation verification, native CLM-safe `WinVerifyTrust` signature validation (Embedded Authenticode, System `CatRoot`, and MSIX `CodeIntegrity.cat` via `FileChecker._verify_signature_native()`), parent-child rules (including core OS parent-tree rules with PID-reuse `create_time` validation), token-boundary regex command-line matching, `VirtualQueryEx` private executable memory indicators (`PAGE_EXECUTE_*`), unverified DLL/module anomaly checks, 1 MB byte entropy (`>= 7.5`), small unverified binaries (`< 50 KB`), deleted/ghost executables on disk, NTFS Alternate Data Stream (ADS) execution, system process typosquatting / double extensions, Mark-of-the-Web (`Zone.Identifier` ZoneId 3/4), hidden/system-attributed binaries outside Windows, removable-drive execution, persistence detection (locale-independent XML `schtasks /query /xml ONE`, 64/32-bit `HKLM` / `HKCU` `Run` keys, IFEO `Debugger`, Startup folders including `.lnk` targets, `RunOnce`, `Winlogon` with Server Core `cmd.exe` exemption, and admin-gated WMI `root\subscription` consumers), network direction/multi-port/multi-peer/clipboard correlation, and LOLBin checks.
+- **`SensitivePaths`:** Scans sensitive system, SYSVOL (including GPP XML files), database, webroot (`webroot_sensitive_patterns` across all fixed drives), and `.rdp` paths using mask-aware SID ACL inspection, Windows hidden-file attribute checks, bounded cycle-safe directory/junction guards, benign-file filtering, and category/severity tagging.
+- **`WebBrowserScanner`:** Read-only audit across 7 installed Windows browsers (Brave, Chrome, Edge, Firefox, Opera, Opera GX, Vivaldi) inspecting `HKLM`/`HKCU` security policies & flags, 64/32-bit registry sideloads, installed extensions, update endpoints, and site/privacy permissions without reading saved passwords, cookies, history, or bookmarks (with informational notice when running under an isolated Windows 11 26H Administrator Protection profile).
 
 ### Windows OS & Compatibility Details (`secuditor_modules.py`)
-- **Windows 10 / 11 / Server detection:** Reads `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion` (`Build`, `UBR`, `EditionID`, `DisplayVersion`), uses `build >= 22000` for Windows 11 identification (covering upgraded systems whose registry `ProductName` remains `"Windows 10"`), supports **Windows 11 24H2 / 25H2 / 26H1 (`28000`) / 26H2 (`26300`)** and **Windows Server 2025**, and selects latest builds within the host's release branch ordered by `RELEASE_DATES` rather than raw integer build comparisons.
-- **Win11 Hardening & Privacy Support:** Reads `TypeOfAdminApprovalMode` for **Administrator Protection**, checks `RestrictSendingNTLMTraffic`, `RestrictReceivingNTLMTraffic`, and `BlockNtlmv1SSO` in NTLM evaluation, uses `RPSessionInterval`/`DisableSR` for System Restore, and isolates `netsh wlan show interfaces` from `Get-NetAdapter` so Location Privacy blocks (`Error 5`) do not erase Wi-Fi adapter inventory.
-- **Subprocess Safety:** Helper commands resolve system binaries from `%SystemRoot%\System32` (`_system_exe`), set `NoDefaultCurrentDirectoryInExePath=1` (`_safe_subproc_env`), and run with `shell=False` + `CREATE_NO_WINDOW` / `SW_HIDE`.
+- **Windows 10 / 11 / Server detection:** Reads `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion` (`Build`, `UBR`, `EditionID`, `DisplayVersion`), uses `build >= 22000` for Windows 11 identification (covering upgraded systems whose registry `ProductName` remains `"Windows 10"`), maps Windows Server & LTSC `EditionID`s, supports **Windows 11 24H2 / 25H2 / 26H1 (`28000`) / 26H2 (`26300`)** and **Windows Server 2025** (separating Hotpatch UBRs from standard LCU builds and isolating per-URL release-health fetches by OS family), and selects latest builds within the host's release branch ordered by `RELEASE_DATES`.
+- **Win11 26H & Server 2025 Hardening Support:** Detects Windows 11 26H **Administrator Protection** shadow-admin isolation (`is_shadow_admin_profile()`), skips absent `root\SecurityCenter2` on Server SKUs in favor of Defender + enterprise EDR service checks, uses `netapi32.dll!DsGetDcNameW` (and local query on Domain Controllers) for `PasswordPolicy`, caps high-volume `wevtutil` Security queries (`/rd:true /c:2000`), adds `manage-bde -status` + Server Core guards for BitLocker, honors RDP Group Policy overrides, checks SMB2/v3 server & client signing, reads `RestrictSendingNTLMTraffic` / `RestrictReceivingNTLMTraffic` / `BlockNtlmv1SSO`, uses `RPSessionInterval`/`DisableSR` for System Restore, and isolates `netsh wlan show interfaces` from `Get-NetAdapter` so Location Privacy blocks (`Error 5`) do not erase Wi-Fi adapter inventory.
+- **Subprocess Safety:** Helper commands resolve system binaries and Win32 DLLs from `%SystemRoot%\System32` (`_system_exe`), set `NoDefaultCurrentDirectoryInExePath=1` (`_safe_subproc_env`), and run with `shell=False` + `CREATE_NO_WINDOW` / `SW_HIDE`.
 
 ---
 
@@ -97,18 +98,19 @@ When the welcome view is active (`host_pulse` tag present):
 - `https://test.secuditor.com/speedtest.png` — 4-thread HTTP Range download throughput test (`SpeedTest`).
 - `https://api.ipify.org` — public IP discovery (`NetStatus`, `GatewayDiscovery`).
 - `https://ipinfo.io/{ip}/json` — ISP and region lookup for public IPs (`NetStatus`).
-- `https://www.google.com` / `www.google.com:443` — HTTP connectivity test (`NetStatus`) and TLS handshake inspection (`SSLInspection`).
+- `https://www.google.com` / `www.google.com:443` — HTTP connectivity test (`NetStatus`) and TLS handshake inspection (`SSLInspection`, with optional HTTP `CONNECT` proxy tunnel fallback).
 - `https://learn.microsoft.com/en-us/windows/release-health/...` — latest OS build baselines (`WindowsUpdates`).
+- `https://www.virustotal.com/gui/file/{sha256}` — optional **user-clicked** hash-only browser link inside `FileChecker` (never contacted automatically and never uploads file contents).
 
 *(HTTPS verification in `secuditor_lite_main.py` uses `_HybridSSLAdapter`, combining the Windows OS certificate store with `certifi`.)*
 
 ### Local File Storage
 - **Logs:** `%LOCALAPPDATA%\Secuditor Lite\Logs\secuditor_<timestamp>.log` (auto-created per session; manual exports via **Export Report** / **Export Logs** / **Export Node** go to user-selected `.txt` files).
-- **OUI Database Cache:** `%LOCALAPPDATA%\Secuditor Lite\Cache\OuiCache.db` (SQLite tables `oui_vendor` and `oui_metadata`).
+- **OUI Database Cache:** `%LOCALAPPDATA%\Secuditor Lite\Cache\OuiCache.db` (SQLite tables `oui_vendor` and `oui_metadata`, opened strictly read-only via SQLite file URI with `%ProgramData%\Secuditor Lite\Cache\OuiCache.db` read-only fallback).
 
 ---
 
 ## 7. Runtime Dependencies
 
-- **Standard Library:** `tkinter`, `ttk`, `scrolledtext`, `sqlite3`, `ssl`, `socket`, `winreg`, `ctypes`, `subprocess`, `ipaddress`, `hashlib`, `concurrent.futures`, `threading`, `json`, `csv`, `re`, `xml.etree.ElementTree`, `html`, `textwrap`.
-- **Third-Party Packages:** `requests`, `urllib3`, `certifi`, `psutil`, `cryptography`, `pywin32` (`pythoncom`, `win32com.client`, `win32com.shell`, `win32net`, `win32security`, `win32gui`, `win32process`, `win32clipboard`, `ntsecuritycon`), `WMI`.
+- **Standard Library:** `tkinter`, `ttk`, `scrolledtext`, `sqlite3`, `ssl`, `socket`, `winreg`, `ctypes`, `subprocess`, `ipaddress`, `hashlib`, `concurrent.futures`, `threading`, `json`, `csv`, `re`, `xml.etree.ElementTree`, `html`, `textwrap`, `pathlib`, `struct`, `math`, `queue`.
+- **Third-Party Packages:** `requests`, `urllib3`, `certifi`, `psutil`, `cryptography`, `pywin32` (`pythoncom`, `win32com.client`, `win32com.shell`, `win32net`, `win32security`, `win32gui` [optional], `win32process`, `ntsecuritycon`), `WMI`.

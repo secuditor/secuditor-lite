@@ -1,4 +1,4 @@
-# Secuditor Lite 2.4.1 – Security Checks & Diagnostics
+# Secuditor Lite 2.4.5 – Security Checks & Diagnostics
 
 This file lists the structured and comprehensive security audit elements that **Secuditor Lite** checks on Windows systems, helping identify misconfigurations, vulnerabilities, and potential risks across **endpoint, network, and operational security layers**.
 
@@ -54,17 +54,32 @@ For complete and accurate results, the tool should be run with **administrator p
 
 ---
 
-### 🔍 LAN Scanning and Traffic Flow
-- IPv4-based incremental local network device discovery
+### 🔍 LAN Scanning, Wi-Fi Security & Traffic Flow
+- IPv4-based incremental local network device discovery (filtering virtual/Hyper-V/WSL switches)
 - MAC address vendor identification using a local OUI database
 - Detection of common open ports and exposed network services
-- Network traffic flow analysis by process, port, protocol, and direction
+- Hybrid kernel-based ETW (`Microsoft-Windows-Kernel-Network`) and `psutil` network traffic flow analysis by process, port, protocol, and direction
 - Identification of active connections and potentially unusual network activity
 
 ---
 
+### 📶 Wi-Fi Security Analyzer (Toolbar)
+- Native Windows WLAN API (`wlanapi.dll`) read-only audit of wireless adapters, active connection, and nearby access points
+- Security protocol & cipher inspection (Open, WEP, WPA/TKIP, WPA2/WPA3-SAE, PMF state) with BSSID OUI vendor lookup
+- Anomaly detection for Evil-Twin / security downgrade conflicts and legacy weak encryption (gracefully noting Windows 11 Location privacy restrictions when nearby BSSID scans are blocked)
+
+---
+
+### 🔎 File Integrity Scanner / Filescan (Toolbar)
+- Strictly read-only streaming cryptographic hash computation (`SHA-256`, `SHA-1`, `MD5`) and Shannon entropy analysis
+- Native `WinVerifyTrust` digital signature verification across Embedded Authenticode, Windows System Catalog (`CatRoot`), and MSIX `CodeIntegrity.cat` with certificate signer, issuer, thumbprint, validity, and timestamp details
+- Static PE header & section parser (architecture, subsystem, compile timestamp, RWX sections, packer section indicators, per-section entropy)
+- Optional user-initiated hash-only VirusTotal lookup link (never uploads files)
+
+---
+
 ### 🛡️ Endpoint Security Settings
-- Antivirus & third-party Endpoint Protection status
+- Antivirus & third-party Endpoint Protection status (WMI `SecurityCenter2` on client SKUs; native service-based Defender & enterprise EDR detection on Windows Server 2025/Server editions)
 - Host-based Firewall status (On / Off) and activity
 - Auto Screen Lock timeout & lock-on-resume configuration
 - User Account Control (UAC) prompt policy
@@ -82,12 +97,13 @@ For complete and accurate results, the tool should be run with **administrator p
 ---
 
 ### 🌍 Remote Access & Exposure
-- Remote Desktop (RDP) status, Network Level Authentication (NLA)
-- PowerShell Remoting (WinRM) service, listener, and remote shell
+- Remote Desktop (RDP) status, Network Level Authentication (NLA), encryption level, and Group Policy overrides
+- PowerShell Remoting (WinRM) service, listener, encryption, authentication, and remote shell (Windows Server default-aware)
 - RPC Print Spooler (RpcEnabled & service exposure)
 - DCOM configuration, authentication level, and hardening flag check
+- PKU2U online-identity authentication policy (`AllowOnlineID`)
 - NetBIOS over TCP/IP, UPnPHost, FTP, Rsync, and Bluetooth exposure + driver signature status
-- SMBv1 optional feature / driver state and SMBv2/v3 signing, encryption, and null-session hardening check
+- SMBv1 optional feature / driver state and SMBv2/v3 server & client signing, encryption, and null-session hardening check (with non-admin registry fallback)
 - Remote Registry service configuration check and WinRM configuration and risk level analysis
 
 ---
@@ -102,16 +118,18 @@ For complete and accurate results, the tool should be run with **administrator p
 ---
 
 ### 🔒 Password Policy Analysis
-- Password length, complexity, and character requirement validation
+- Password length, complexity, and character requirement validation (using modern `DsGetDcNameW` and direct local query on Domain Controllers)
 - Password expiration, history, and reuse policy analysis
 - Account lockout thresholds, reset timers, and lockout duration review
+- Windows Hello / PIN & Biometrics sign-in enrollment check (read-only HKLM)
 - Identification of weak or legacy authentication configurations
 - Overall assessment of domain-level password policy strength
 
 ---
 
 ### 🪪 Credential Integrity
-- Credential Guard status and virtualization-based security enforcement check
+- Credential Guard status and virtualization-based security enforcement check (Domain Controller-aware)
+- LSASS Protected Process Light (`RunAsPPL` / `RunAsPPLBoot`), binary integrity, and WDigest plaintext logon policy
 - Non-admin Cached Credentials audit (`CachedLogonsCount`, Kerberos ticket cache via `klist`, and Windows Credential Vault via `vaultcmd`)
 
 ---

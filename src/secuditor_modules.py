@@ -18,6 +18,7 @@ from secuditor_utilities import (
     _system_exe,
     _safe_subproc_env,
     _run_check_output,
+    is_shadow_admin_profile,
 )
 
 # ===== SUBPROCESS SETTINGS =====
@@ -256,8 +257,26 @@ def get_windows_edition(edition_id):
         "ProfessionalEducationN": "Pro Education N",
         "Enterprise": "Enterprise",
         "EnterpriseN": "Enterprise N",
+        "EnterpriseS": "Enterprise LTSC",
+        "EnterpriseSN": "Enterprise N LTSC",
+        "IoTEnterprise": "IoT Enterprise",
+        "IoTEnterpriseS": "IoT Enterprise LTSC",
         "Education": "Education",
-        "EducationN": "Education N"
+        "EducationN": "Education N",
+        # Windows Server EditionIDs
+        "ServerStandard": "Standard",
+        "ServerStandardEval": "Standard Evaluation",
+        "ServerStandardCor": "Standard (Server Core)",
+        "ServerStandardACor": "Standard (Server Core)",
+        "ServerDatacenter": "Datacenter",
+        "ServerDatacenterEval": "Datacenter Evaluation",
+        "ServerDatacenterCor": "Datacenter (Server Core)",
+        "ServerDatacenterACor": "Datacenter (Server Core)",
+        "ServerDatacenterNanoServer": "Datacenter Nano",
+        "ServerAzureStackHCICor": "Azure Local",
+        "ServerEssentials": "Essentials",
+        "ServerWeb": "Web",
+        "ServerCloudStorage": "Storage",
     }
 
     return editions.get(
@@ -322,6 +341,118 @@ def is_domain_controller():
         pass
     return False
 
+
+def is_windows_server():
+    """Return True if the host OS is a Windows Server edition (ServerNT or LanmanNT)."""
+    try:
+        product_type = _read_reg_value(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\ProductOptions",
+            "ProductType",
+        )
+        if isinstance(product_type, str) and product_type.strip():
+            return product_type.strip().casefold() in ("servernt", "lanmannt")
+    except Exception:
+        pass
+
+    try:
+        product_name = _read_reg_value(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "ProductName",
+        )
+        if isinstance(product_name, str) and "server" in product_name.casefold():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_server_core():
+    """Return True if the host OS is Windows Server Core (no desktop Shell.Application)."""
+    try:
+        install_type = _read_reg_value(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "InstallationType",
+        )
+        if isinstance(install_type, str) and install_type.strip():
+            return install_type.strip().casefold() == "server core"
+    except Exception:
+        pass
+    return False
+
+
+def _ds_get_dc_name(domain_name=None):
+    """Locate a domain controller via modern netapi32!DsGetDcNameW (DNS-safe, Win11 26H / Server 2025)."""
+    try:
+        class _DOMAIN_CONTROLLER_INFOW(ctypes.Structure):
+            _fields_ = [
+                ("DomainControllerName", wintypes.LPWSTR),
+                ("DomainControllerAddress", wintypes.LPWSTR),
+                ("DomainControllerAddressType", wintypes.ULONG),
+                ("DomainGuid", ctypes.c_ubyte * 16),
+                ("DomainName", wintypes.LPWSTR),
+                ("DnsForestName", wintypes.LPWSTR),
+                ("Flags", wintypes.ULONG),
+                ("DcSiteName", wintypes.LPWSTR),
+                ("ClientSiteName", wintypes.LPWSTR),
+            ]
+
+        netapi32 = ctypes.WinDLL(_system_exe("netapi32.dll"))
+        netapi32.DsGetDcNameW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            wintypes.ULONG,
+            ctypes.POINTER(ctypes.POINTER(_DOMAIN_CONTROLLER_INFOW)),
+        ]
+        netapi32.DsGetDcNameW.restype = wintypes.DWORD
+        netapi32.NetApiBufferFree.argtypes = [ctypes.c_void_p]
+        netapi32.NetApiBufferFree.restype = wintypes.DWORD
+
+        p_info = ctypes.POINTER(_DOMAIN_CONTROLLER_INFOW)()
+        # 0x00000010 = DS_DIRECTORY_SERVICE_REQUIRED (prefers AD DNS DC; retry with 0 if needed)
+        for flags in (0x00000010, 0):
+            rc = netapi32.DsGetDcNameW(
+                None,
+                domain_name or None,
+                None,
+                None,
+                flags,
+                ctypes.byref(p_info),
+            )
+            if rc == 0 and p_info:
+                try:
+                    dc_name = p_info.contents.DomainControllerName
+                    if dc_name:
+                        return dc_name.strip()
+                finally:
+                    netapi32.NetApiBufferFree(p_info)
+                    p_info = ctypes.POINTER(_DOMAIN_CONTROLLER_INFOW)()
+            elif p_info:
+                netapi32.NetApiBufferFree(p_info)
+                p_info = ctypes.POINTER(_DOMAIN_CONTROLLER_INFOW)()
+    except Exception:
+        pass
+
+    # Fallback: LOGONSERVER environment variable when querying the primary/current user domain
+    try:
+        logon_srv = os.environ.get("LOGONSERVER", "").strip()
+        comp_name = os.environ.get("COMPUTERNAME", "").strip()
+        user_dom = os.environ.get("USERDOMAIN", "").strip()
+        if (
+            logon_srv.startswith("\\\\")
+            and len(logon_srv) > 2
+            and (not domain_name or (user_dom and domain_name.casefold() == user_dom.casefold()))
+            and (is_domain_controller() or not comp_name or logon_srv[2:].casefold() != comp_name.casefold())
+        ):
+            return logon_srv
+    except Exception:
+        pass
+    return None
+
 # --- Domain/workgroup info ---
 def _check_laps():
     """Check legacy Microsoft LAPS and built-in Windows LAPS configuration."""
@@ -334,7 +465,7 @@ def _check_laps():
 
         try:
             with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE, legacy_key, 0, winreg.KEY_READ
+                winreg.HKEY_LOCAL_MACHINE, legacy_key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
             ) as key:
                 try:
                     enabled, _ = winreg.QueryValueEx(key, "AdmPwdEnabled")
@@ -357,7 +488,7 @@ def _check_laps():
                     winreg.HKEY_LOCAL_MACHINE,
                     windows_laps_key,
                     0,
-                    winreg.KEY_READ,
+                    winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
                 ) as key:
                     try:
                         backup_directory, _ = winreg.QueryValueEx(
@@ -438,8 +569,8 @@ def get_domain_settings():
 
     # --- Domain / Workgroup detection ---
     try:
-
-        NetGetJoinInformation = ctypes.windll.netapi32.NetGetJoinInformation
+        netapi32 = ctypes.WinDLL(_system_exe("netapi32.dll"))
+        NetGetJoinInformation = netapi32.NetGetJoinInformation
         NetGetJoinInformation.argtypes = [
             wintypes.LPCWSTR,
             ctypes.POINTER(wintypes.LPWSTR),
@@ -447,7 +578,7 @@ def get_domain_settings():
         ]
         NetGetJoinInformation.restype = wintypes.DWORD
 
-        NetApiBufferFree = ctypes.windll.netapi32.NetApiBufferFree
+        NetApiBufferFree = netapi32.NetApiBufferFree
         NetApiBufferFree.argtypes = [ctypes.c_void_p]
         NetApiBufferFree.restype = wintypes.DWORD
 
@@ -459,13 +590,12 @@ def get_domain_settings():
             3: "Domain"
         }
 
-        computer_name = socket.gethostname()
-
         name_buffer = wintypes.LPWSTR()
         join_status = ctypes.c_int()
 
+        # Pass None for local machine to avoid loopback RPC overhead/restrictions on Server 2025
         result = NetGetJoinInformation(
-            computer_name,
+            None,
             ctypes.byref(name_buffer),
             ctypes.byref(join_status)
         )
@@ -2667,6 +2797,7 @@ class SecuritySettings:
                     "Get-BitLockerVolume -ErrorAction Stop | Select-Object -ExpandProperty ProtectionStatus",
                 ],
                 shell=False, text=True, errors="ignore",
+                timeout=10,
                 stderr=subprocess.DEVNULL,
                 env=_safe_subproc_env(),
                 creationflags=_CREATE_NO_WINDOW,
@@ -2680,33 +2811,62 @@ class SecuritySettings:
         except Exception:
             pass
 
-        # Fallback without requiring admin privileges via Shell.Application
+        # Read-only CLI fallback (works on Windows Server & Server Core when BitLocker feature is installed)
         try:
-            ps_shell = (
-                "$s = New-Object -ComObject Shell.Application; "
-                "Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { "
-                "$p = ($_.DeviceID + '\\'); "
-                "$s.NameSpace($p).Self.ExtendedProperty('System.Volume.BitLockerProtection') }"
-            )
-            output = subprocess.check_output(
-                [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_shell],
-                text=True, errors="ignore",
-                stderr=subprocess.DEVNULL,
-                env=_safe_subproc_env(),
-                creationflags=_CREATE_NO_WINDOW,
-                startupinfo=_STARTUPINFO,
-            ).strip().splitlines()
-            vals = set()
-            for line in output:
-                s = line.strip()
-                if s.isdigit():
-                    vals.add(int(s))
-            if vals & {1, 3, 6, 7}:
-                return "Enabled"
-            if vals:
-                return "Disabled"
+            bde_exe = _system_exe("manage-bde.exe")
+            if os.path.isfile(bde_exe):
+                bde_out = subprocess.check_output(
+                    [bde_exe, "-status"],
+                    shell=False, text=True, errors="ignore",
+                    timeout=10,
+                    stderr=subprocess.DEVNULL,
+                    env=_safe_subproc_env(),
+                    creationflags=_CREATE_NO_WINDOW,
+                    startupinfo=_STARTUPINFO,
+                )
+                saw_off = False
+                for line in bde_out.splitlines():
+                    low = line.strip().lower()
+                    if "protection status:" in low:
+                        val = low.split(":", 1)[1].strip()
+                        if re.search(r"\bon\b", val):
+                            return "Enabled"
+                        if re.search(r"\boff\b", val):
+                            saw_off = True
+                if saw_off:
+                    return "Disabled"
         except Exception:
             pass
+
+        # Fallback without requiring admin privileges via Shell.Application (desktop editions only; skip on Server Core)
+        if not is_server_core():
+            try:
+                ps_shell = (
+                    "$s = New-Object -ComObject Shell.Application; "
+                    "Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { "
+                    "$p = ($_.DeviceID + '\\'); "
+                    "$s.NameSpace($p).Self.ExtendedProperty('System.Volume.BitLockerProtection') }"
+                )
+                output = subprocess.check_output(
+                    [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_shell],
+                    text=True, errors="ignore",
+                    timeout=10,
+                    stderr=subprocess.DEVNULL,
+                    env=_safe_subproc_env(),
+                    creationflags=_CREATE_NO_WINDOW,
+                    startupinfo=_STARTUPINFO,
+                ).strip().splitlines()
+                vals = set()
+                for line in output:
+                    s = line.strip()
+                    if s.isdigit():
+                        vals.add(int(s))
+                if vals & {1, 3, 6, 7}:
+                    return "Enabled"
+                if vals:
+                    return "Disabled"
+            except Exception:
+                pass
 
         return "Unknown"
 
@@ -2769,43 +2929,33 @@ class SecuritySettings:
           2. WMI CIM fallback
         Returns: Enabled / Disabled / Unsupported / Unknown
         """
-        # --- 1) Try registry (works on all modern Windows, no admin needed) ---
+        # --- 1) Try registry directly (no PowerShell, works on all modern Windows without admin) ---
         try:
-            reg_script = (
-                "Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State' "
-                "-Name UEFISecureBootEnabled | Select-Object -ExpandProperty UEFISecureBootEnabled"
+            sb_val = _read_reg_value(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+                "UEFISecureBootEnabled",
             )
-
-            output = subprocess.check_output(
-                [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", reg_script],
-                shell=False, text=True, encoding="utf-8",
-                stderr=subprocess.STDOUT,
-                env=_safe_subproc_env(),
-                creationflags=_CREATE_NO_WINDOW,
-                startupinfo=_STARTUPINFO,
-            ).strip()
-
-            if output == "1":
-                return "Enabled"
-            if output == "0":
-                return "Disabled"
-        except subprocess.CalledProcessError as e:
-            # Registry path missing = unsupported BIOS / Legacy boot
-            if "cannot find path" in str(e.output).lower():
-                pass  # fallback to WMI
-            else:
-                pass
+            if sb_val is not None:
+                sb_int = int(sb_val)
+                if sb_int == 1:
+                    return "Enabled"
+                if sb_int == 0:
+                    return "Disabled"
+        except (OSError, ValueError, TypeError):
+            pass
 
         # --- 2) Fallback: WMI SecureBoot class (usually works, but not always installed) ---
         try:
             wmi_script = (
                 "Get-CimInstance -Namespace root\\Microsoft\\Windows\\HardwareManagement "
-                "-ClassName MS_SecureBoot | Select-Object -ExpandProperty SecureBootEnabled"
+                "-ClassName MS_SecureBoot -ErrorAction Stop | Select-Object -ExpandProperty SecureBootEnabled"
             )
 
             wmi_output = subprocess.check_output(
                 [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", wmi_script],
-                shell=False, text=True, encoding="utf-8",
+                shell=False, text=True, encoding="utf-8", errors="replace",
+                timeout=10,
                 stderr=subprocess.STDOUT,
                 env=_safe_subproc_env(),
                 creationflags=_CREATE_NO_WINDOW,
@@ -2816,7 +2966,7 @@ class SecuritySettings:
                 return "Enabled"
             if wmi_output.lower() == "false":
                 return "Disabled"
-        except:
+        except (subprocess.SubprocessError, OSError, UnicodeError):
             pass
 
         # Neither registry nor WMI worked
@@ -2920,71 +3070,103 @@ class SecuritySettings:
             parsed.append((name, active))
         return parsed
 
+    _SERVER_EDR_SERVICES = (
+        ("Microsoft Defender for Endpoint", "Sense"),
+        ("CrowdStrike Falcon", "CSFalconService"),
+        ("SentinelOne", "SentinelAgent"),
+        ("Sophos Endpoint", "Sophos Endpoint Defense Service"),
+        ("Sophos Endpoint", "SAVService"),
+        ("ESET Endpoint Security", "ekrn"),
+        ("Trend Micro", "TMBMServer"),
+        ("Carbon Black", "CbDefense"),
+        ("Palo Alto Cortex XDR", "cyserver"),
+        ("Trellix / McAfee", "mfemms"),
+        ("Symantec Endpoint Protection", "SepMasterService"),
+        ("Bitdefender Endpoint", "EPProtectedService"),
+    )
+
+    @classmethod
+    def _detect_server_edr_services(cls):
+        """Read-only inspection of common enterprise AV/EDR Windows services (for Server SKUs without SecurityCenter2)."""
+        found = {}
+        for display_name, svc_name in cls._SERVER_EDR_SERVICES:
+            try:
+                svc = psutil.win_service_get(svc_name)
+                running = str(svc.status() or "").strip().lower() == "running"
+                # Prefer Active if multiple services map to the same vendor display name
+                if display_name not in found or running:
+                    found[display_name] = running
+            except Exception:
+                continue
+        return list(found.items())
+
     def get_quick_endpoint_status(self):
         """
         Lightweight non-cached endpoint AV and local firewall summary for the welcome view.
-        Uses in-process WMI SecurityCenter2 first (with PowerShell fallback) and does not touch _security_settings_cache.
+        Uses in-process WMI SecurityCenter2 on client SKUs and native service checks on Windows Server.
         """
         av_products = []
         fw_products = []
-        queried_sc2 = False
+        on_server = is_windows_server()
+        queried_sc2 = on_server  # Skip SecurityCenter2 entirely on Server SKUs (namespace does not exist)
 
-        com_initialized = False
-        try:
-            import gc
-            import win32com.client
-
+        if not on_server:
+            com_initialized = False
             try:
-                pythoncom.CoInitialize()
-                com_initialized = True
-            except Exception:
-                com_initialized = False
+                import gc
+                import win32com.client
 
-            def _read_sc2_in_com():
-                sc2 = win32com.client.GetObject(r"winmgmts:\\.\root\SecurityCenter2")
-                av_list = [
-                    (
-                        str(getattr(av, "displayName", "") or "").strip(),
-                        getattr(av, "productState", None),
-                    )
-                    for av in sc2.InstancesOf("AntiVirusProduct")
-                ]
-                fw_list = [
-                    (
-                        str(getattr(fw, "displayName", "") or "").strip(),
-                        getattr(fw, "productState", None),
-                    )
-                    for fw in sc2.InstancesOf("FirewallProduct")
-                ]
-                return av_list, fw_list
-
-            def _normalize_sc2(rows):
-                out = []
-                for name, raw_state in rows:
-                    if not name:
-                        continue
-                    try:
-                        active = (int(raw_state) & 0xF000) == 0x1000
-                    except (TypeError, ValueError):
-                        active = None
-                    out.append((name, active))
-                return out
-
-            raw_av, raw_fw = _read_sc2_in_com()
-            av_products = _normalize_sc2(raw_av)
-            fw_products = _normalize_sc2(raw_fw)
-            queried_sc2 = True
-        except Exception as exc:
-            # Skip PowerShell fallback if SecurityCenter2 namespace does not exist (e.g. Server editions)
-            if "invalid namespace" in str(exc).lower() or "-2147217394" in str(exc):
-                queried_sc2 = True
-        finally:
-            if com_initialized:
                 try:
-                    gc.collect()
-                    pythoncom.CoUninitialize()
+                    pythoncom.CoInitialize()
+                    com_initialized = True
                 except Exception:
-                    pass
+                    com_initialized = False
+
+                def _read_sc2_in_com():
+                    sc2 = win32com.client.GetObject(r"winmgmts:\\.\root\SecurityCenter2")
+                    av_list = [
+                        (
+                            str(getattr(av, "displayName", "") or "").strip(),
+                            getattr(av, "productState", None),
+                        )
+                        for av in sc2.InstancesOf("AntiVirusProduct")
+                    ]
+                    fw_list = [
+                        (
+                            str(getattr(fw, "displayName", "") or "").strip(),
+                            getattr(fw, "productState", None),
+                        )
+                        for fw in sc2.InstancesOf("FirewallProduct")
+                    ]
+                    return av_list, fw_list
+
+                def _normalize_sc2(rows):
+                    out = []
+                    for name, raw_state in rows:
+                        if not name:
+                            continue
+                        try:
+                            active = (int(raw_state) & 0xF000) == 0x1000
+                        except (TypeError, ValueError):
+                            active = None
+                        out.append((name, active))
+                    return out
+
+                raw_av, raw_fw = _read_sc2_in_com()
+                av_products = _normalize_sc2(raw_av)
+                fw_products = _normalize_sc2(raw_fw)
+                queried_sc2 = True
+            except Exception as exc:
+                # Skip PowerShell fallback if SecurityCenter2 namespace does not exist (e.g. Server editions)
+                if "invalid namespace" in str(exc).lower() or "-2147217394" in str(exc):
+                    queried_sc2 = True
+            finally:
+                if com_initialized:
+                    try:
+                        gc.collect()
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
 
         if not queried_sc2:
             ps_query = (
@@ -3017,6 +3199,9 @@ class SecuritySettings:
             except Exception:
                 pass
 
+        if on_server and not av_products:
+            av_products = self._detect_server_edr_services()
+
         third_party_active = [n for n, act in av_products if act is True and n.lower() != "windows defender"]
         third_party_inactive = [n for n, act in av_products if act is False and n.lower() != "windows defender"]
         defender_states = [act for n, act in av_products if n.lower() == "windows defender"]
@@ -3025,16 +3210,32 @@ class SecuritySettings:
             av_line = f"{', '.join(third_party_active)} is: Active"
         elif True in defender_states:
             av_line = "Windows Defender is: Active"
-        elif third_party_inactive:
-            av_line = f"{third_party_inactive[0]} is: Inactive"
-        elif False in defender_states:
-            av_line = "Windows Defender is: Inactive"
         else:
-            # Fallback for Server editions / unavailable SecurityCenter2
-            win_def = _run(["sc", "query", "WinDefend"]).upper()
-            if "RUNNING" in win_def:
+            # Check Windows Defender service state before concluding Inactive on Server/missing SC2
+            win_def_state = None
+            try:
+                wd_svc = psutil.win_service_get("WinDefend")
+                wd_stat = str(wd_svc.status() or "").strip().lower()
+                if wd_stat == "running":
+                    win_def_state = True
+                elif wd_stat == "stopped":
+                    win_def_state = False
+            except Exception:
+                win_def_out = _run(["sc", "query", "WinDefend"]).upper()
+                if "RUNNING" in win_def_out:
+                    win_def_state = True
+                elif "STOPPED" in win_def_out:
+                    win_def_state = False
+
+            if on_server and win_def_state is True:
                 av_line = "Windows Defender is: Active"
-            elif "STOPPED" in win_def:
+            elif third_party_inactive:
+                av_line = f"{third_party_inactive[0]} is: Inactive"
+            elif False in defender_states:
+                av_line = "Windows Defender is: Inactive"
+            elif win_def_state is True:
+                av_line = "Windows Defender is: Active"
+            elif win_def_state is False:
                 av_line = "Windows Defender is: Inactive"
             else:
                 av_line = "Antivirus status is: Unknown"
@@ -3116,78 +3317,87 @@ class SecuritySettings:
         except Exception:
             result["Windows Defender"].append("Windows Defender (Unknown)")
 
-        # --- Third-party AV products ---
-        try:
-            ps_av = (
-                'Get-CimInstance -Namespace "root/SecurityCenter2" '
-                '-ClassName AntiVirusProduct | Select-Object displayName,productState | '
-                'ConvertTo-Json -Compress'
-            )
-            output = subprocess.check_output(
-                [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps_av],
-                shell=False,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                env=_safe_subproc_env(),
-                creationflags=_CREATE_NO_WINDOW,
-                startupinfo=_STARTUPINFO,
-            ).strip()
-            if output:
-                data = json.loads(output)
-                if isinstance(data, dict):
-                    av_items = [data]
-                elif isinstance(data, list):
-                    av_items = data
-                else:
-                    av_items = []
-
-                for item in av_items:
-                    if not isinstance(item, dict):
-                        continue
-                    name = str(item.get("displayName") or "").strip()
-                    if not name or name.lower() == "windows defender":
-                        continue
-                    try:
-                        state = int(item.get("productState"))
-                    except (TypeError, ValueError):
-                        result["Endpoint Protection"].append(f"{name} (Unknown)")
-                        continue
-
-                    # SecurityCenter2 scanner-state nibble (0xF000): 0x1000 = enabled/active
-                    active = (state & 0xF000) == 0x1000
-                    result["Endpoint Protection"].append(
-                        f"{name} ({'Active' if active else 'Inactive'})"
-                    )
-        except Exception:
-            pass
-
-        # --- Host-based Firewall (SecurityCenter2 3rd-party aware + Windows Firewall fallback) ---
-        try:
-            active_3p_fw = None
-            try:
-                ps_fw = (
-                    'Get-CimInstance -Namespace "root/SecurityCenter2" '
-                    '-ClassName FirewallProduct -ErrorAction SilentlyContinue | '
-                    'Select-Object displayName,productState | ConvertTo-Json -Compress'
+        # --- Third-party AV / EDR products ---
+        on_server = is_windows_server()
+        if on_server:
+            # Windows Server does not expose root/SecurityCenter2; inspect enterprise AV/EDR services read-only
+            for edr_name, edr_active in self._detect_server_edr_services():
+                result["Endpoint Protection"].append(
+                    f"{edr_name} ({'Active' if edr_active else 'Inactive'})"
                 )
-                fw_out = subprocess.check_output(
-                    [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps_fw],
-                    shell=False, text=True, encoding="utf-8", errors="replace",
+        else:
+            try:
+                ps_av = (
+                    'Get-CimInstance -Namespace "root/SecurityCenter2" '
+                    '-ClassName AntiVirusProduct | Select-Object displayName,productState | '
+                    'ConvertTo-Json -Compress'
+                )
+                output = subprocess.check_output(
+                    [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps_av],
+                    shell=False,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=10,
                     env=_safe_subproc_env(),
                     creationflags=_CREATE_NO_WINDOW,
                     startupinfo=_STARTUPINFO,
                 ).strip()
-                if fw_out:
-                    fw_products = self._parse_sc2_products(json.loads(fw_out))
-                    for fw_name, fw_act in fw_products:
-                        if fw_act is True and fw_name.lower() != "windows firewall":
-                            active_3p_fw = fw_name
-                            break
+                if output:
+                    data = json.loads(output)
+                    if isinstance(data, dict):
+                        av_items = [data]
+                    elif isinstance(data, list):
+                        av_items = data
+                    else:
+                        av_items = []
+
+                    for item in av_items:
+                        if not isinstance(item, dict):
+                            continue
+                        name = str(item.get("displayName") or "").strip()
+                        if not name or name.lower() == "windows defender":
+                            continue
+                        try:
+                            state = int(item.get("productState"))
+                        except (TypeError, ValueError):
+                            result["Endpoint Protection"].append(f"{name} (Unknown)")
+                            continue
+
+                        # SecurityCenter2 scanner-state nibble (0xF000): 0x1000 = enabled/active
+                        active = (state & 0xF000) == 0x1000
+                        result["Endpoint Protection"].append(
+                            f"{name} ({'Active' if active else 'Inactive'})"
+                        )
             except Exception:
-                active_3p_fw = None
+                pass
+
+        # --- Host-based Firewall (SecurityCenter2 3rd-party aware on client + Windows Firewall fallback) ---
+        try:
+            active_3p_fw = None
+            if not on_server:
+                try:
+                    ps_fw = (
+                        'Get-CimInstance -Namespace "root/SecurityCenter2" '
+                        '-ClassName FirewallProduct -ErrorAction SilentlyContinue | '
+                        'Select-Object displayName,productState | ConvertTo-Json -Compress'
+                    )
+                    fw_out = subprocess.check_output(
+                        [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps_fw],
+                        shell=False, text=True, encoding="utf-8", errors="replace",
+                        timeout=10,
+                        env=_safe_subproc_env(),
+                        creationflags=_CREATE_NO_WINDOW,
+                        startupinfo=_STARTUPINFO,
+                    ).strip()
+                    if fw_out:
+                        fw_products = self._parse_sc2_products(json.loads(fw_out))
+                        for fw_name, fw_act in fw_products:
+                            if fw_act is True and fw_name.lower() != "windows firewall":
+                                active_3p_fw = fw_name
+                                break
+                except Exception:
+                    active_3p_fw = None
 
             if active_3p_fw:
                 result["Host-based Firewall"] = f"{active_3p_fw} (On)"
@@ -4033,20 +4243,23 @@ class RemoteAccessSettings:
                 continue
         return True
 
-    def assess_risk(self, service, listeners, auth, encrypted):
+    def assess_risk(self, service, listeners, auth, encrypted, ports=None):
         if not service["running"]:
             return "None"
 
         if auth.get("Basic"):
             return "Critical"
 
-        if listeners["http"] and not encrypted:
+        http_active = bool(listeners.get("http")) or (
+            bool(listeners.get("unknown")) and bool(ports) and (5985 in ports)
+        )
+        if http_active and not encrypted:
             return "High"
 
-        if listeners["http"] and listeners["https"]:
+        if listeners.get("http") and listeners.get("https"):
             return "Medium"
 
-        if listeners["https"]:
+        if listeners.get("https"):
             return "Low"
 
         return "Medium"
@@ -4065,8 +4278,8 @@ class RemoteAccessSettings:
         ports = self.check_ports()
         auth = self.check_auth()
         encrypted = self.check_encryption()
-        risk = self.assess_risk(service, listeners, auth, encrypted)
-        verdict = self.winrm_verdict(service, listeners, ports, risk)
+        risk = self.assess_risk(service, listeners, auth, encrypted, ports=ports)
+        verdict = self.winrm_verdict(service, listeners, ports, risk, encrypted=encrypted)
 
         _audit_winrm_cache = {
             "service": service,
@@ -4081,7 +4294,7 @@ class RemoteAccessSettings:
 
         return _audit_winrm_cache
 
-    def winrm_verdict(self, service, listeners, ports, risk):
+    def winrm_verdict(self, service, listeners, ports, risk, encrypted=None):
         status = service.get("status", "Unknown").lower()
 
         if status == "unknown":
@@ -4094,6 +4307,10 @@ class RemoteAccessSettings:
             if not service.get("running") and not ports:
                 return "Enabled, Low Risk (No ports listeners)"
             if 5985 in ports:
+                if risk in ("High", "Critical") or encrypted is False:
+                    return "Enabled, High Risk (HTTP listener on 5985)"
+                if is_windows_server():
+                    return "Enabled, Moderate Risk (Server default HTTP 5985, encrypted)"
                 return "Enabled, High Risk (HTTP listener on 5985)"
             if 5986 in ports:
                 return "Enabled, Moderate Risk (HTTPS listener on 5986)"
@@ -4178,8 +4395,11 @@ class RemoteAccessSettings:
                     ("szName", wintypes.WCHAR * 248),
                 ]
 
-            bth = ctypes.WinDLL(_system_exe("bthprops.cpl"))
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            bth_path = _system_exe("bthprops.cpl")
+            if not os.path.isabs(bth_path) or not os.path.isfile(bth_path):
+                raise OSError("bthprops.cpl not present in System32")
+            bth = ctypes.WinDLL(bth_path)
+            k32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
             k32.CloseHandle.argtypes = [wintypes.HANDLE]
             k32.CloseHandle.restype = wintypes.BOOL
 
@@ -4599,8 +4819,12 @@ class RemoteAccessSettings:
         ):
             return "Enabled, Potentially Dangerous (Insecure SMB service settings)"
 
+        client_signing = data.get("ClientSigningRequired")
         if bool(cfg.get("RequireSecuritySignature")) or bool(cfg.get("EncryptData")):
             return "Enabled, Low Risk (Signing/Encryption enforced)"
+
+        if client_signing is True:
+            return "Enabled, Moderate Risk (Server signing optional; Client signing enforced)"
 
         return "Enabled, Moderate Risk (Signing/Encryption not required)"
 
@@ -4622,7 +4846,8 @@ class RemoteAccessSettings:
                 return "Enabled, Moderate Risk (Online identities allowed)"
             return "Unknown"
         except FileNotFoundError:
-            return "Enabled, Default (Not configured; allows online IDs)"
+            # Windows 10/11 & Server 2025 OS default when AllowOnlineID is absent is Disabled
+            return "Disabled (Default)"
         except (PermissionError, OSError, ValueError, TypeError):
             return "Unknown"
 
@@ -4652,37 +4877,47 @@ class RemoteAccessSettings:
             "SMB2": "Unknown",
         }
 
-        # --- Remote Desktop (RDP) ---
+        # --- Remote Desktop (RDP, honoring Group Policy overrides first) ---
         try:
-            key_path = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
-            with winreg.ConnectRegistry(None, winreg.HKEY_LOCAL_MACHINE) as hklm:
-                with winreg.OpenKey(hklm, key_path) as key:
-                    # --- Check if RDP is enabled ---
-                    fDenyTSConnections, _ = winreg.QueryValueEx(key, "fDenyTSConnections")
-                    rdp_enabled = fDenyTSConnections == 0
+            ts_gpo_path = r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+            ts_local_path = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
+            ts_rdp_tcp_path = r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
 
-                    if rdp_enabled:
-                        # --- Check Network Level Authentication (NLA) ---
-                        try:
-                            key_sec_path = r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
-                            with winreg.OpenKey(hklm, key_sec_path) as sec_key:
-                                nla, _ = winreg.QueryValueEx(sec_key, "UserAuthentication")
-                                min_encryption, _ = winreg.QueryValueEx(sec_key, "MinEncryptionLevel")
+            def _read_ts_val(val_name, local_path):
+                gpo_val = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, ts_gpo_path, val_name)
+                if gpo_val is not None:
+                    return gpo_val, True
+                loc_val = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, local_path, val_name)
+                return loc_val, False
 
-                                # Assess security
-                                if nla == 1 and min_encryption >= 2:  # 2 or higher = moderate/strong
-                                    verdict = "Enabled, Low Risk (Default settings)"
-                                else:
-                                    verdict = "Enabled, Potentially Exposed (Without NLA or weak encryption)"
-                        except FileNotFoundError:
-                            verdict = "Enabled, Potentially Exposed (Configuration missing or insecure)"
+            f_deny, deny_from_gpo = _read_ts_val("fDenyTSConnections", ts_local_path)
+            if f_deny is None:
+                result["Remote Desktop"] = "Disabled"
+            elif int(f_deny) != 0:
+                result["Remote Desktop"] = "Disabled (Group Policy)" if deny_from_gpo else "Disabled"
+            else:
+                nla, nla_gpo = _read_ts_val("UserAuthentication", ts_rdp_tcp_path)
+                min_enc, enc_gpo = _read_ts_val("MinEncryptionLevel", ts_rdp_tcp_path)
+                sec_layer, _ = _read_ts_val("SecurityLayer", ts_rdp_tcp_path)
+                from_gpo = deny_from_gpo or nla_gpo or enc_gpo
+
+                if nla is None and min_enc is None:
+                    verdict = "Enabled, Potentially Exposed (Configuration missing or insecure)"
+                else:
+                    nla_ok = (int(nla) == 1) if nla is not None else False
+                    # Default MinEncryptionLevel is 2 (Client Compatible); SecurityLayer 0 = legacy RDP security
+                    enc_ok = (int(min_enc) >= 2) if min_enc is not None else True
+                    layer_ok = (int(sec_layer) != 0) if sec_layer is not None else True
+                    if nla_ok and enc_ok and layer_ok:
+                        verdict = (
+                            "Enabled, Low Risk (Group Policy)"
+                            if from_gpo
+                            else "Enabled, Low Risk (Default settings)"
+                        )
                     else:
-                        verdict = "Disabled"
+                        verdict = "Enabled, Potentially Exposed (Without NLA or weak encryption)"
+                result["Remote Desktop"] = verdict
 
-                    result["Remote Desktop"] = verdict
-
-        except FileNotFoundError:
-            result["Remote Desktop"] = "Disabled"
         except PermissionError:
             result["Remote Desktop"] = "Unknown"
         except Exception:
@@ -4738,31 +4973,85 @@ class RemoteAccessSettings:
         except Exception:
             result["SMB1"] = "Unknown"
 
-        # --- SMB2 ---
+        # --- SMB2 (with non-admin registry fallback + SMB Client signing check) ---
         try:
             result["SMB2"] = "Unknown"
+            data = {}
+            try:
+                ps_smb2 = (
+                    "$svc = Get-Service -Name LanmanServer -ErrorAction SilentlyContinue; "
+                    "$cfg = Get-SmbServerConfiguration -ErrorAction SilentlyContinue | "
+                    "Select-Object EnableSMB2Protocol, RequireSecuritySignature, EnableSecuritySignature, "
+                    "EncryptData, RejectUnencryptedAccess, EnableStrictNameChecking, "
+                    "EnableAuthenticateUserSharing, NullSessionShares, NullSessionPipes, "
+                    "SmbServerNameHardeningLevel; "
+                    "$reg = Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters' "
+                    "-ErrorAction SilentlyContinue; "
+                    "[PSCustomObject]@{"
+                    "Service = if ($svc) { @{ Status = $svc.Status.ToString(); StartType = $svc.StartType.ToString() } } else { $null }; "
+                    "Config = $cfg; "
+                    "RestrictNullSessAccess = if ($reg -and ($reg.PSObject.Properties.Name -contains 'restrictnullsessaccess')) { $reg.restrictnullsessaccess } else { $null }"
+                    "} | ConvertTo-Json -Depth 3 -Compress"
+                )
+                output = subprocess.check_output(
+                    [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps_smb2],
+                    shell=False, text=True, encoding="utf-8", errors="replace",
+                    timeout=10,
+                    env=_safe_subproc_env(), creationflags=_CREATE_NO_WINDOW, startupinfo=_STARTUPINFO
+                ).strip()
+                data = json.loads(output) if output else {}
+            except Exception:
+                data = {}
 
-            ps_smb2 = (
-                "$svc = Get-Service -Name LanmanServer -ErrorAction SilentlyContinue; "
-                "$cfg = Get-SmbServerConfiguration -ErrorAction SilentlyContinue | "
-                "Select-Object EnableSMB2Protocol, RequireSecuritySignature, EnableSecuritySignature, "
-                "EncryptData, RejectUnencryptedAccess, EnableStrictNameChecking, "
-                "EnableAuthenticateUserSharing, NullSessionShares, NullSessionPipes, "
-                "SmbServerNameHardeningLevel; "
-                "$reg = Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters' "
-                "-ErrorAction SilentlyContinue; "
-                "[PSCustomObject]@{"
-                "Service = if ($svc) { @{ Status = $svc.Status.ToString(); StartType = $svc.StartType.ToString() } } else { $null }; "
-                "Config = $cfg; "
-                "RestrictNullSessAccess = if ($reg -and ($reg.PSObject.Properties.Name -contains 'restrictnullsessaccess')) { $reg.restrictnullsessaccess } else { $null }"
-                "} | ConvertTo-Json -Depth 3 -Compress"
+            # Non-admin registry fallback when Get-SmbServerConfiguration returns null/denied
+            if not isinstance(data, dict):
+                data = {}
+            if not isinstance(data.get("Service"), dict):
+                try:
+                    lm_svc = psutil.win_service_get("LanmanServer")
+                    data["Service"] = {
+                        "Status": str(lm_svc.status() or ""),
+                        "StartType": str(lm_svc.start_type() or ""),
+                    }
+                except Exception:
+                    data["Service"] = {}
+
+            if not isinstance(data.get("Config"), dict) or data["Config"].get("EnableSMB2Protocol") is None:
+                srv_params = r"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters"
+                smb2_val = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, srv_params, "SMB2")
+                req_sig = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, srv_params, "RequireSecuritySignature")
+                enc_data = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, srv_params, "EncryptData")
+                rej_unenc = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, srv_params, "RejectUnencryptedAccess")
+                dis_strict = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, srv_params, "DisableStrictNameChecking")
+                null_shares = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, srv_params, "NullSessionShares")
+                restrict_null = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, srv_params, "restrictnullsessaccess")
+                if data.get("RestrictNullSessAccess") is None and restrict_null is not None:
+                    data["RestrictNullSessAccess"] = restrict_null
+
+                data["Config"] = {
+                    "EnableSMB2Protocol": True if smb2_val is None else (int(smb2_val) != 0),
+                    "RequireSecuritySignature": (
+                        bool(int(req_sig)) if req_sig is not None else is_domain_controller()
+                    ),
+                    "EncryptData": bool(int(enc_data)) if enc_data is not None else False,
+                    "RejectUnencryptedAccess": True if rej_unenc is None else bool(int(rej_unenc)),
+                    "EnableStrictNameChecking": True if dis_strict is None else (int(dis_strict) == 0),
+                    "EnableAuthenticateUserSharing": False,
+                    "NullSessionShares": null_shares if null_shares is not None else [],
+                }
+
+            # SMB Client signing (default-on in Win11 24H2-26H & Server 2025, Build >= 26100)
+            cli_req_sig = _read_reg_value(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters",
+                "RequireSecuritySignature",
             )
-            output = subprocess.check_output(
-                [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps_smb2],
-                shell=False, text=True, encoding="utf-8", errors="replace",
-                env=_safe_subproc_env(), creationflags=_CREATE_NO_WINDOW, startupinfo=_STARTUPINFO
-            ).strip()
-            data = json.loads(output) if output else {}
+            if cli_req_sig is not None:
+                data["ClientSigningRequired"] = bool(int(cli_req_sig))
+            else:
+                local_os = get_local_windows_info() or {}
+                data["ClientSigningRequired"] = int(local_os.get("Build") or 0) >= 26100
+
             result["SMB2"] = self._evaluate_smb2_service_verdict(data)
 
         except Exception:
@@ -4918,9 +5207,20 @@ class RemoteAccessSettings:
             else:
                 listeners_info = self.check_listeners()
                 winrm_ports = self.check_ports()
+                winrm_auth = self.check_auth()
+                winrm_encrypted = self.check_encryption()
+                server_default_safe = (
+                    is_windows_server()
+                    and not winrm_auth.get("Basic")
+                    and bool(winrm_encrypted)
+                )
 
                 if listeners_info.get("http") or listeners_info.get("https"):
-                    result["PowerShell Remoting"] = "Enabled, Potentially Dangerous"
+                    result["PowerShell Remoting"] = (
+                        "Enabled, Moderate Risk (Server default)"
+                        if server_default_safe
+                        else "Enabled, Potentially Dangerous"
+                    )
                 elif listeners_info.get("unknown"):
                     # Non-admin fallback: inspect listening ports and WSMAN\WinRS registry policy
                     allow_shell = None
@@ -4944,7 +5244,11 @@ class RemoteAccessSettings:
                     if allow_shell == 0:
                         result["PowerShell Remoting"] = "Disabled"
                     elif winrm_ports:
-                        result["PowerShell Remoting"] = "Enabled, Potentially Dangerous"
+                        result["PowerShell Remoting"] = (
+                            "Enabled, Moderate Risk (Server default)"
+                            if server_default_safe
+                            else "Enabled, Potentially Dangerous"
+                        )
                     else:
                         result["PowerShell Remoting"] = "Unknown"
                 else:
@@ -5823,6 +6127,8 @@ class PasswordPolicy:
 
             if factors:
                 return True, f"Enabled ({', '.join(factors)})"
+            if is_shadow_admin_profile():
+                return False, "Not Configured (Isolated Admin Profile)"
             return False, "Not Configured"
         except Exception:
             return False, "Unknown"
@@ -5900,15 +6206,22 @@ class PasswordPolicy:
                 result["LAPS"] = "Unknown"
 
         # --- Determine the correct policy server ---
+        on_dc = is_domain_controller()
         target_server = None
         if is_domain_joined:
-            try:
-                target_server = win32net.NetGetDCName(None, None)
-            except Exception:
+            if on_dc:
+                # On a Domain Controller, local SAM/AD IS the domain policy authority (pass None).
                 target_server = None
+            else:
+                target_server = _ds_get_dc_name(None)
+                if not target_server:
+                    try:
+                        target_server = win32net.NetGetDCName(None, None)
+                    except Exception:
+                        target_server = None
 
-        # Never fall back to local policy when domain DC lookup fails.
-        if is_domain_joined and not target_server:
+        # Never fall back to local policy on a member machine when domain DC lookup fails.
+        if is_domain_joined and not on_dc and not target_server:
             policy_servers = []
         else:
             policy_servers = [target_server]
@@ -5994,11 +6307,17 @@ class PasswordPolicy:
             account_server = None
             account_query_allowed = True
         elif is_domain_joined and not is_cloud_account:
-            try:
-                account_server = win32net.NetGetDCName(None, acct_domain)
-            except Exception:
-                account_server = target_server
-            account_query_allowed = bool(account_server)
+            if on_dc and (not name or acct_domain.casefold() == name.split(".")[0].casefold()):
+                account_server = None
+                account_query_allowed = True
+            else:
+                account_server = _ds_get_dc_name(acct_domain)
+                if not account_server:
+                    try:
+                        account_server = win32net.NetGetDCName(None, acct_domain)
+                    except Exception:
+                        account_server = target_server
+                account_query_allowed = bool(account_server) or on_dc
         else:
             account_query_allowed = False
 
@@ -6460,6 +6779,11 @@ class CredentialIntegrity:
             _credential_guard_cache = "Not supported by current Windows edition"
             return "Not supported by current Windows edition"
 
+        # Credential Guard is unsupported by Microsoft on Active Directory Domain Controllers
+        if is_domain_controller():
+            _credential_guard_cache = "Not supported on Domain Controllers"
+            return _credential_guard_cache
+
         ps_cmd = [
             "powershell",
             "-NoProfile",
@@ -6531,7 +6855,7 @@ class CredentialIntegrity:
 
     def check_lsass_integrity(self):
         details = {}
-        lsass_path = r"C:\Windows\System32\lsass.exe"
+        lsass_path = _system_exe("lsass.exe")
 
         # Path
         details['Path'] = lsass_path if os.path.exists(lsass_path) else "lsass.exe not found"
@@ -6605,7 +6929,7 @@ class CredentialIntegrity:
 
     # --- LSASS Signature ---
     def check_lsass_signature(self):
-        lsass_path = r"C:\Windows\System32\lsass.exe"
+        lsass_path = _system_exe("lsass.exe")
         if not os.path.exists(lsass_path):
             return "lsass.exe not found"
         return "Valid" if self.verify_signature(lsass_path) else "Invalid"
@@ -6917,10 +7241,14 @@ class WindowsEvents:
                 except Exception:
                     pass
 
+        max_events_per_chunk = 2000
         try:
             counts = {int(eid): 0 for eid in event_map.keys()}
             event_ids = list(counts.keys())
             chunk_size = 15
+            capped = False
+            timed_out_chunks = 0
+            completed_chunks = 0
 
             for start in range(0, len(event_ids), chunk_size):
                 chunk = event_ids[start: start + chunk_size]
@@ -6932,18 +7260,25 @@ class WindowsEvents:
                     log_name,
                     query,
                     "/f:xml",
+                    "/rd:true",
+                    f"/c:{max_events_per_chunk}",
                 ]
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                    env=_safe_subproc_env(),
-                    creationflags=_CREATE_NO_WINDOW,
-                    startupinfo=_STARTUPINFO,
-                )
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=25,
+                        env=_safe_subproc_env(),
+                        creationflags=_CREATE_NO_WINDOW,
+                        startupinfo=_STARTUPINFO,
+                    )
+                except subprocess.TimeoutExpired:
+                    timed_out_chunks += 1
+                    continue
+
                 if proc.returncode != 0:
                     err_l = (proc.stderr or "").lower()
                     if proc.returncode == 5 or "access is denied" in err_l:
@@ -6951,11 +7286,20 @@ class WindowsEvents:
                         return None
                     continue
 
+                completed_chunks += 1
                 if proc.stdout:
-                    for raw_eid in re.findall(r"<EventID[^>]*>(\d+)</EventID>", proc.stdout):
+                    matched_ids = re.findall(r"<EventID[^>]*>(\d+)</EventID>", proc.stdout)
+                    if len(matched_ids) >= max_events_per_chunk:
+                        capped = True
+                    for raw_eid in matched_ids:
                         eid = int(raw_eid)
                         if eid in counts:
                             counts[eid] += 1
+
+            if timed_out_chunks > 0 and completed_chunks == 0:
+                result["Last 24 Hours"] = "Timed out (high event volume)"
+                _append_widget("  Timed out (high event volume)\n")
+                return result
 
             cat_lookup = category_map or {}
             events = []
@@ -6971,6 +7315,9 @@ class WindowsEvents:
                 })
 
             result["Last 24 Hours"] = events
+            result["Capped"] = capped
+            result["CapLimit"] = max_events_per_chunk
+            result["PartialTimeout"] = timed_out_chunks > 0
 
             if report_widget:
                 active = [e for e in events if e["Count"] > 0]
@@ -6978,11 +7325,16 @@ class WindowsEvents:
                     f"  {e['Description']} ({e['Event ID']}): {e['Count']}\n"
                     for e in active
                 )
+                if capped:
+                    block += f"  [Note: Query capped at {max_events_per_chunk} newest events per batch]\n"
+                if timed_out_chunks > 0:
+                    block += f"  [Note: {timed_out_chunks} event batch(es) timed out due to high log volume]\n"
                 _append_widget(block)
 
-        except Exception:
-            result["Last 24 Hours"] = "Access denied"
-            _append_widget("  Access denied\n")
+        except Exception as exc:
+            err_msg = "Access denied" if "access is denied" in str(exc).lower() else f"Query failed ({type(exc).__name__})"
+            result["Last 24 Hours"] = err_msg
+            _append_widget(f"  {err_msg}\n")
 
         return result
 
@@ -7002,7 +7354,7 @@ class WindowsEvents:
         log_name = str(data.get("LogName") or "Event Log")
 
         if isinstance(events, str):
-            if log_name.lower() == "security":
+            if log_name.lower() == "security" and events.strip().lower() == "access denied":
                 return "\n".join([
                     "",
                     " Last 24 Hours  |  Status: Administrator Required",
@@ -7028,10 +7380,14 @@ class WindowsEvents:
             key=lambda e: (int(e.get("Priority", 9)), int(e.get("Event ID") or 0))
         )
         total_cases = sum(int(e.get("Count") or 0) for e in active_events)
+        is_capped = bool(data.get("Capped"))
+        cap_limit = int(data.get("CapLimit") or 2000)
+        partial_timeout = bool(data.get("PartialTimeout"))
+        total_label = f"{total_cases}+ (capped)" if is_capped else str(total_cases)
 
         lines = [
             "",
-            f" Last 24 Hours  |  Total Events: {total_cases}  |  Active Event Types: {len(active_events)} of {total_monitored}",
+            f" Last 24 Hours  |  Total Events: {total_label}  |  Active Event Types: {len(active_events)} of {total_monitored}",
             sep,
         ]
 
@@ -7052,11 +7408,12 @@ class WindowsEvents:
             cat = _clip(e.get("Category", "General"), w_cat)
             eid = int(e.get("Event ID") or 0)
             cnt = int(e.get("Count") or 0)
+            cnt_str = f"{cnt}+" if (is_capped and cnt >= cap_limit) else str(cnt)
             lines.append(
                 f" {desc:<{w_desc}}{gap}"
                 f"{eid:>{w_id}}{gap}"
                 f"{cat:<{w_cat}}{gap}"
-                f"{cnt:>{w_cnt}}"
+                f"{cnt_str:>{w_cnt}}"
             )
 
         for e in active_events:
@@ -7067,6 +7424,17 @@ class WindowsEvents:
 
         for e in zero_events:
             _append_row(e)
+
+        if is_capped or partial_timeout:
+            lines.append(sep)
+            if is_capped:
+                lines.append(
+                    f"   Note: High log volume — capped at {cap_limit:,} most recent events per batch."
+                )
+            if partial_timeout:
+                lines.append(
+                    "   Note: One or more event query batches timed out due to high log volume."
+                )
 
         return "\n".join(lines)
 
@@ -7235,26 +7603,84 @@ class WindowsUpdates:
         return cls.RELEASE_DATES.get((os_name, release))
 
     @classmethod
-    def fetch_latest_builds(cls):
-        """Fetch latest Windows builds from Microsoft's release-health pages."""
-        builds = {}
+    def _select_sources_for_os(cls, os_name=None):
+        """Filter RELEASE_HEALTH_SOURCES to the URL(s) matching os_name, or all sources when unspecified."""
+        if not os_name:
+            return cls.RELEASE_HEALTH_SOURCES
+        low = str(os_name).strip().casefold()
+        if low.startswith("windows 11"):
+            prefix = "windows 11"
+        elif low.startswith("windows 10"):
+            prefix = "windows 10"
+        elif low.startswith("windows server"):
+            prefix = "server "
+        else:
+            return cls.RELEASE_HEALTH_SOURCES
+        filtered = tuple(
+            (url, patterns)
+            for url, patterns in cls.RELEASE_HEALTH_SOURCES
+            if any(k.casefold().startswith(prefix) for k in patterns)
+        )
+        return filtered or cls.RELEASE_HEALTH_SOURCES
 
-        try:
-            for url, patterns in cls.RELEASE_HEALTH_SOURCES:
+    @staticmethod
+    def _is_hotpatch_host():
+        """Return True if this Windows Server host is enrolled in Hotpatch updates."""
+        for subkey, val_name in (
+            (r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Update\TargetingInfo\Installed\Server.OS.amd64", "Hotpatch"),
+            (r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "HotpatchEnabled"),
+        ):
+            try:
+                val = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, subkey, val_name)
+                if val in (1, True, "1", "true", "True"):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    @classmethod
+    def _extract_builds_for_pattern(cls, name, pattern, text, hotpatch_host=False):
+        """Extract build matches, separating Server 2025 Hotpatch UBRs from standard LCU UBRs when HTML rows are present."""
+        if name == "Server 2025" and "<tr" in text.lower():
+            rows = re.findall(r"<tr\b[^>]*>.*?</tr>", text, flags=re.IGNORECASE | re.DOTALL)
+            std_matches = []
+            hp_matches = []
+            for row in rows:
+                row_builds = re.findall(pattern, row)
+                if not row_builds:
+                    continue
+                if "hotpatch" in row.lower():
+                    hp_matches.extend(row_builds)
+                else:
+                    std_matches.extend(row_builds)
+            if hotpatch_host and hp_matches:
+                return hp_matches
+            if not hotpatch_host and std_matches:
+                return std_matches
+        return re.findall(pattern, text)
+
+    @classmethod
+    def fetch_latest_builds(cls, os_name=None):
+        """Fetch latest Windows builds from Microsoft's release-health pages with per-URL fault isolation."""
+        builds = {}
+        sources = cls._select_sources_for_os(os_name)
+        hotpatch_host = cls._is_hotpatch_host() if (not os_name or "server" in str(os_name).lower()) else False
+
+        for url, patterns in sources:
+            try:
                 resp = requests.get(url, timeout=10)
                 resp.raise_for_status()
                 text = resp.text
 
                 for name, pattern in patterns.items():
-                    matches = re.findall(pattern, text)
+                    matches = cls._extract_builds_for_pattern(name, pattern, text, hotpatch_host=hotpatch_host)
                     if matches:
                         builds[name] = max(
                             matches,
                             key=lambda x: tuple(int(v) for v in x.split(".")),
                         )
-
-        except Exception as e:
-            print(f"[Windows Build Fetch] Error: {e}")
+            except Exception as e:
+                print(f"[Windows Build Fetch] Error ({url}): {e}")
 
         return builds
 
@@ -7382,8 +7808,8 @@ class WindowsUpdates:
         elif os_name and os_name.startswith("Windows Server"):
             release = self.SERVER_RELEASES.get(local_build)
 
-        # Fetch Microsoft information
-        builds = self.fetch_latest_builds()
+        # Fetch Microsoft information (scoped to the host OS family with per-URL isolation)
+        builds = self.fetch_latest_builds(os_name=os_name)
         latest_build = self._select_latest_build(os_name, builds, release=release or display_version)
         status = self._determine_status(local_build, local_ubr, latest_build, os_name=os_name)
 

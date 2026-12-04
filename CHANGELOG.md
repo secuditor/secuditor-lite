@@ -2,7 +2,21 @@
 All notable changes to **Secuditor Lite** are documented in this file.
 
 ---
-## [2.4.1] – 2026-11-23 Latest
+
+## [2.4.5] – 2026-12-04 Latest
+- Added a Wi-Fi Security Analyzer module accessible from the toolbar
+- Added a File Integrity Scanner module accessible from the toolbar
+- Added a Dark / Light Mode toggle button to the toolbar
+- Filtered unnecessary `.db` file noise in AppData and Temp folders
+- Improved Traffic Flow detection with a hybrid kernel-based approach
+- Implemented `configuration.json` for internal data management
+- Expanded finding details in the Scan Suspicious Activity module
+- Improved UI visuals and optimized performance
+- Fixed bugs and included compatibility and security updates
+
+---
+
+## [2.4.1] – 2026-11-23
 - Added a Cached Credentials check to the Credential Integrity module
 - Added a Windows Hello check to the Password Policy module
 - Added PKU2U Authentication detection to the Remote Access module

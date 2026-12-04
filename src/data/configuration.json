@@ -1,0 +1,21 @@
+{
+  "app": {
+    "name": "Secuditor Lite",
+    "version": "2.4.5",
+    "copyright": "Copyright © 2026 Menahem Levinski. All rights reserved.",
+    "default_theme": "light"
+  },
+  "links": {
+    "website_url": "https://secuditor.com",
+    "website_display": "www.secuditor.com",
+    "contact_email": "info@secuditor.com",
+    "privacy_policy_url": "https://github.com/secuditor/secuditor-lite/blob/main/PRIVACY.md",
+    "license_url": "https://github.com/secuditor/secuditor-lite/blob/main/LICENSE.txt"
+  },
+  "updates": {
+    "version_url": "https://updates.secuditor.com/version.json",
+    "oui_version_url": "https://updates.secuditor.com/oui-version.json",
+    "oui_csv_url": "https://updates.secuditor.com/oui.csv",
+    "oui_client_version": "4.5"
+  }
+}

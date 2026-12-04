@@ -22,7 +22,11 @@ import socket
 import ssl
 import winreg
 import xml.etree.ElementTree as ET
-import win32gui, win32con, win32process, win32clipboard, win32security
+import win32process, win32security
+try:
+    import win32gui
+except ImportError:
+    win32gui = None
 
 from urllib.parse import urlparse, quote
 from ctypes import wintypes
@@ -61,9 +65,11 @@ from secuditor_utilities import (
     _safe_subproc_env,
     _subproc_kwargs_hide_window,
     _run_check_output,
+    FileChecker,
+    is_shadow_admin_profile,
 )
 
-with open(resource_path("data/sec.json"), "r", encoding="utf-8") as f:
+with open(resource_path("data/security.json"), "r", encoding="utf-8") as f:
     SEC = json.load(f)
 
 # --- Data for Suspicious Processes ---
@@ -87,6 +93,25 @@ WEBROOT_SENSITIVE_PATTERNS = SEC.get(
     ["*.config", "*.php", "*.js", "*.asp", "*.aspx"],
 )
 KNOWN_BENIGN_FILES = {f.lower() for f in SEC.get("known_benign_files", [])}
+IGNORED_TEMP_DIR_PATTERNS = tuple(
+    p.lower()
+    for p in SEC.get(
+        "ignored_temp_dir_patterns",
+        [
+            "_mei*",
+            "pytest-of-*",
+            "pip-*",
+            "npm-*",
+            "yarn-*",
+            "pnpm-*",
+            "nugetscratch",
+            "scoped_dir*",
+            "msedge_*",
+            "chrome_*",
+            "crashpad*",
+        ],
+    )
+)
 
 # --- Data for SSL/TLS Interception ---
 LEGIT_ISSUERS = SEC["legit_issuers"]
@@ -235,20 +260,115 @@ class SSLInspection:
                     return tok
         return None
 
+    class _ProxyAuthRequiredError(Exception):
+        pass
+
     @staticmethod
-    def _fetch_peer_cert(host: str, port: int, context: ssl.SSLContext, connect_host=None):
-        """Connect, perform TLS handshake, and return (DER bytes, negotiated TLS version, peer IP)."""
-        target = connect_host or host
-        with socket.create_connection((target, port), timeout=5) as sock:
-            peer_ip = None
+    def _parse_proxy_host_port(raw_proxy: str):
+        """Extract (host, port) for HTTPS from an env, WinINet, or WinHTTP proxy string."""
+        if not raw_proxy:
+            return None
+        text = str(raw_proxy).strip()
+        if not text:
+            return None
+        chosen = None
+        if "=" in text and "://" not in text:
+            parts = {}
+            for seg in text.split(";"):
+                if "=" in seg:
+                    k, v = seg.split("=", 1)
+                    parts[k.strip().lower()] = v.strip()
+            chosen = parts.get("https") or parts.get("http")
+        else:
+            chosen = text.split(";")[0].strip()
+        if not chosen:
+            return None
+        if "://" not in chosen:
+            chosen = f"http://{chosen}"
+        try:
+            u = urlparse(chosen)
+            if u.hostname:
+                return u.hostname, int(u.port or 8080)
+        except Exception:
+            return None
+        return None
+
+    @classmethod
+    def _get_configured_https_proxy(cls):
+        """Return (proxy_tuple_or_None, has_pac_bool) from env, WinINet, and WinHTTP settings."""
+        has_pac = False
+        try:
+            for k in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"):
+                val = os.environ.get(k)
+                if val:
+                    parsed = cls._parse_proxy_host_port(val)
+                    if parsed:
+                        return parsed, False
+            wininet = SuspiciousProxy._collect_wininet()
+            if wininet.get("pac"):
+                has_pac = True
+            if wininet.get("raw_manual"):
+                parsed = cls._parse_proxy_host_port(wininet["raw_manual"])
+                if parsed:
+                    return parsed, has_pac
+            _, winhttp_raw, winhttp_pac = SuspiciousProxy._collect_winhttp()
+            if winhttp_pac:
+                has_pac = True
+            if winhttp_raw:
+                parsed = cls._parse_proxy_host_port(winhttp_raw)
+                if parsed:
+                    return parsed, has_pac
+        except Exception:
+            pass
+        return None, has_pac
+
+    @classmethod
+    def _open_tls_socket(cls, host: str, port: int, connect_host=None, proxy=None):
+        """Open a direct TCP socket or HTTP CONNECT tunnel through an unauthenticated proxy."""
+        if not proxy:
+            target = connect_host or host
+            sock = socket.create_connection((target, port), timeout=5)
             try:
                 peer_ip = sock.getpeername()[0]
             except OSError:
                 peer_ip = None
+            return sock, peer_ip
+
+        p_host, p_port = proxy
+        sock = socket.create_connection((p_host, p_port), timeout=5)
+        try:
+            req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+            sock.sendall(req.encode("ascii", errors="ignore"))
+            resp = b""
+            while b"\r\n\r\n" not in resp and len(resp) < 8192:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                resp += chunk
+            first_line = resp.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+            if " 407 " in first_line:
+                sock.close()
+                raise cls._ProxyAuthRequiredError("HTTPS proxy requires authentication (HTTP 407)")
+            if " 200 " not in first_line:
+                sock.close()
+                raise OSError(f"Proxy CONNECT failed: {first_line.strip() or 'no response'}")
+            return sock, None
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+    @classmethod
+    def _fetch_peer_cert(cls, host: str, port: int, context: ssl.SSLContext, connect_host=None, proxy=None):
+        """Connect (directly or via HTTP CONNECT proxy), perform TLS handshake, and return (DER, TLS version, peer IP)."""
+        sock, peer_ip = cls._open_tls_socket(host, port, connect_host=connect_host, proxy=proxy)
+        with sock:
             with context.wrap_socket(sock, server_hostname=host) as ssock:
                 return ssock.getpeercert(binary_form=True), ssock.version(), peer_ip
 
-    def _verify_public_chain(self, host: str, port: int, expected_fingerprint=None, connect_host=None):
+    def _verify_public_chain(self, host: str, port: int, expected_fingerprint=None, connect_host=None, proxy=None):
         """
         Verify certificate chain against public WebPKI roots (certifi).
 
@@ -264,7 +384,7 @@ class SSLInspection:
             public_ctx = ssl.create_default_context(cafile=certifi.where())
             public_ctx.check_hostname = True
             public_ctx.verify_mode = ssl.CERT_REQUIRED
-            pub_der, _, _ = self._fetch_peer_cert(host, port, public_ctx, connect_host=connect_host)
+            pub_der, _, _ = self._fetch_peer_cert(host, port, public_ctx, connect_host=connect_host, proxy=proxy)
             if expected_fingerprint is not None:
                 pub_fp = hashlib.sha256(pub_der).hexdigest()
                 if pub_fp != expected_fingerprint:
@@ -288,7 +408,7 @@ class SSLInspection:
             return _ssl_inspection_cache[cache_key]
 
         try:
-            # --- Stage 1: Verify against Windows OS trust store first ---
+            # --- Stage 1: Verify against Windows OS trust store first (with HTTP CONNECT proxy fallback) ---
             os_ctx = ssl.create_default_context()
             os_ctx.check_hostname = True
             os_ctx.verify_mode = ssl.CERT_REQUIRED
@@ -296,29 +416,60 @@ class SSLInspection:
             os_trusted = True
             verify_error = None
             peer_ip = None
+            active_proxy = None
+            configured_proxy, has_pac = self._get_configured_https_proxy()
+
+            def _stage1_fetch(proxy_arg=None):
+                nonlocal os_trusted, verify_error
+                os_trusted = True
+                verify_error = None
+                try:
+                    return self._fetch_peer_cert(host, port, os_ctx, proxy=proxy_arg)
+                except ssl.SSLCertVerificationError as verify_exc:
+                    os_trusted = False
+                    verify_error = getattr(verify_exc, "verify_message", None) or str(verify_exc)
+                    # Fallback unverified fetch only to extract certificate metadata for reporting
+                    raw_ctx = ssl.create_default_context()
+                    raw_ctx.check_hostname = False
+                    raw_ctx.verify_mode = ssl.CERT_NONE
+                    return self._fetch_peer_cert(host, port, raw_ctx, proxy=proxy_arg)
+
             try:
-                der, tls_version, peer_ip = self._fetch_peer_cert(host, port, os_ctx)
-            except ssl.SSLCertVerificationError as verify_exc:
-                os_trusted = False
-                verify_error = getattr(verify_exc, "verify_message", None) or str(verify_exc)
-                # Fallback unverified fetch only to extract certificate metadata for reporting
-                raw_ctx = ssl.create_default_context()
-                raw_ctx.check_hostname = False
-                raw_ctx.verify_mode = ssl.CERT_NONE
-                der, tls_version, peer_ip = self._fetch_peer_cert(host, port, raw_ctx)
+                der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
+            except (OSError, TimeoutError) as direct_err:
+                if configured_proxy:
+                    active_proxy = configured_proxy
+                    try:
+                        der, tls_version, peer_ip = _stage1_fetch(proxy_arg=active_proxy)
+                    except self._ProxyAuthRequiredError as auth_err:
+                        return {
+                            "error": str(auth_err),
+                            "ssl_interception_detected": False,
+                            "interception_legit": False,
+                            "interception_reason": str(auth_err),
+                            "verdict": "Unknown",
+                        }
+                elif has_pac:
+                    return {
+                        "error": f"Direct TLS blocked (PAC proxy configured): {direct_err}",
+                        "ssl_interception_detected": False,
+                        "interception_legit": False,
+                        "interception_reason": "Direct TLS unreachable (PAC proxy configured)",
+                        "verdict": "Unknown",
+                    }
+                else:
+                    raise
 
             fingerprint_stage1 = hashlib.sha256(der).hexdigest()
 
-            # --- Stage 2: Check whether an OS-trusted cert also chains to a public WebPKI root ---
-            public_trusted = (
-                self._verify_public_chain(
-                    host,
-                    port,
-                    expected_fingerprint=fingerprint_stage1,
-                    connect_host=peer_ip,
-                )
-                if os_trusted
-                else False
+            # --- Stage 2: Always check against public WebPKI roots (certifi) ---
+            # Also handles fresh/air-gapped Server Core where Windows CTL hasn't cached a public root yet.
+            public_trusted = self._verify_public_chain(
+                host,
+                port,
+                expected_fingerprint=fingerprint_stage1,
+                connect_host=peer_ip,
+                proxy=active_proxy,
             )
 
             cert = x509.load_der_x509_certificate(der)
@@ -394,12 +545,17 @@ class SSLInspection:
             triggers = []
             trust_mismatch = False
             public_check_inconclusive = False
+            os_root_uncached = False
 
             if not os_trusted:
-                trust_mismatch = True
-                triggers.append(
-                    f"Untrusted certificate ({verify_error})" if verify_error else "Untrusted certificate"
-                )
+                if public_trusted is True:
+                    # Genuine public WebPKI cert (verified via certifi), but Windows CTL hasn't cached the root yet
+                    os_root_uncached = True
+                else:
+                    trust_mismatch = True
+                    triggers.append(
+                        f"Untrusted certificate ({verify_error})" if verify_error else "Untrusted certificate"
+                    )
             elif public_trusted is False:
                 trust_mismatch = True
                 triggers.append("Non-public root CA")
@@ -427,7 +583,7 @@ class SSLInspection:
             reason = None
 
             if inspected:
-                if not os_trusted or not host_matched or weak_sig or unusual_lifetime:
+                if (not os_trusted and not os_root_uncached) or not host_matched or weak_sig or unusual_lifetime:
                     verdict = "Suspicious"
                     reason = ", ".join(triggers)
                 elif os_trusted and public_trusted is False and matched_legit_vendor:
@@ -443,6 +599,9 @@ class SSLInspection:
             elif public_check_inconclusive:
                 verdict = "Unknown"
                 reason = "Public CA verification unavailable"
+            elif os_root_uncached:
+                verdict = "Not Detected"
+                reason = "Verified via public WebPKI roots (Windows OS root store uncached)"
             else:
                 verdict = "Not Detected"
 
@@ -669,33 +828,26 @@ class SuspiciousProxy:
 
     @staticmethod
     def _get_authenticode_info(path):
-        """Return (status, signer_subject) for an executable using PowerShell Get-AuthenticodeSignature."""
-        if not path:
+        """Return (status, signer_subject) for an executable using native WinVerifyTrust (CLM-safe)."""
+        if not path or not os.path.isfile(path):
             return "Unknown", ""
         try:
-            out = subprocess.check_output(
-                [
-                    _system_exe("powershell.exe"),
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "$s = Get-AuthenticodeSignature -LiteralPath $env:SECUDITOR_SIG_PATH; "
-                    "[PSCustomObject]@{ Status = [string]$s.Status; "
-                    "Signer = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { '' } } | "
-                    "ConvertTo-Json -Compress",
-                ],
-                env=_safe_subproc_env({"SECUDITOR_SIG_PATH": path}),
-                text=True,
-                timeout=5,
-                stderr=subprocess.DEVNULL,
-                **_subproc_kwargs_hide_window(),
-            ).strip()
-            if out:
-                data = json.loads(out)
-                return (data.get("Status") or "Unknown"), (data.get("Signer") or "")
+            sig_info = FileChecker._verify_signature_native(path)
+            code_u32 = sig_info.get("status_code")
+            if sig_info.get("status") == "Valid" or code_u32 == 0:
+                status = "Valid"
+            elif code_u32 in (0x800B0100, 0x800B0003):
+                status = "NotSigned"
+            elif code_u32 == 0x80096010:
+                status = "HashMismatch"
+            elif code_u32 in (0x800B0109, 0x800B010A, 0x800B010C, 0x800B0111, 0x800B0101):
+                status = "NotTrusted"
+            else:
+                status = "Unknown"
+            signer = (sig_info.get("signer") or "").strip()
+            return status, signer
         except Exception:
-            pass
-        return "Unknown", ""
+            return "Unknown", ""
 
     @classmethod
     def _find_listener_for_port(cls, port, target_host=None):
@@ -795,17 +947,77 @@ class SuspiciousProxy:
 
     @staticmethod
     def _collect_winhttp():
+        """Read WinHTTP proxy configuration via locale-independent native WinHttpGetDefaultProxyConfiguration (+ advproxy check)."""
+        try:
+            class _WINHTTP_PROXY_INFO(ctypes.Structure):
+                _fields_ = [
+                    ("dwAccessType", wintypes.DWORD),
+                    ("lpszProxy", ctypes.c_void_p),
+                    ("lpszProxyBypass", ctypes.c_void_p),
+                ]
+
+            winhttp = ctypes.WinDLL(_system_exe("winhttp.dll"), use_last_error=True)
+            kernel32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
+            winhttp.WinHttpGetDefaultProxyConfiguration.argtypes = [ctypes.POINTER(_WINHTTP_PROXY_INFO)]
+            winhttp.WinHttpGetDefaultProxyConfiguration.restype = wintypes.BOOL
+            kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalFree.restype = ctypes.c_void_p
+
+            info = _WINHTTP_PROXY_INFO()
+            if winhttp.WinHttpGetDefaultProxyConfiguration(ctypes.byref(info)):
+                proxy_val = ""
+                try:
+                    if info.lpszProxy:
+                        proxy_val = (ctypes.wstring_at(info.lpszProxy) or "").strip()
+                finally:
+                    if info.lpszProxy:
+                        kernel32.GlobalFree(info.lpszProxy)
+                    if info.lpszProxyBypass:
+                        kernel32.GlobalFree(info.lpszProxyBypass)
+
+                # WINHTTP_ACCESS_TYPE_NAMED_PROXY = 3
+                if info.dwAccessType == 3 and proxy_val:
+                    return proxy_val, proxy_val, ""
+
+                # Check Win11/Server 2025 advanced WinHTTP proxy (netsh winhttp show advproxy)
+                try:
+                    adv_out = _run_check_output(["netsh", "winhttp", "show", "advproxy"], timeout=5)
+                    adv_proxy_val = ""
+                    adv_pac_val = ""
+                    m_proxy = re.search(r"^\s*Proxy\s*:\s*(.+)$", adv_out, re.IGNORECASE | re.MULTILINE)
+                    if m_proxy:
+                        cand = m_proxy.group(1).strip()
+                        if cand and cand.lower() not in ("(none)", "none", "direct", ""):
+                            adv_proxy_val = cand
+                    m_pac = re.search(r"^\s*AutoConfigUrl\s*:\s*(\S+)", adv_out, re.IGNORECASE | re.MULTILINE)
+                    if m_pac:
+                        cand_pac = m_pac.group(1).strip()
+                        if cand_pac and cand_pac.lower() not in ("(none)", "none", ""):
+                            adv_pac_val = cand_pac
+                    if adv_proxy_val and adv_pac_val:
+                        return f"[AdvProxy] {adv_proxy_val} (PAC: {adv_pac_val})", adv_proxy_val, adv_pac_val
+                    if adv_proxy_val:
+                        return f"[AdvProxy] {adv_proxy_val}", adv_proxy_val, ""
+                    if adv_pac_val:
+                        return f"[AdvProxy PAC] {adv_pac_val}", "", adv_pac_val
+                except Exception:
+                    pass
+
+                return "Direct Access", "", ""
+        except Exception:
+            pass
+
         try:
             out = _run_check_output(["netsh", "winhttp", "show", "proxy"], timeout=5)
             if "Direct access" in out:
-                return "Direct Access", ""
+                return "Direct Access", "", ""
             m = re.search(r"Proxy Server\(s\)\s*:\s*(.+)", out, re.IGNORECASE)
             if m:
                 val = m.group(1).strip()
-                return val, val
-            return "Configured / Unknown", ""
+                return val, val, ""
+            return "Configured / Unknown", "", ""
         except Exception:
-            return "Unable to determine", ""
+            return "Unable to determine", "", ""
 
     @classmethod
     def _collect_env_proxies(cls):
@@ -854,7 +1066,7 @@ class SuspiciousProxy:
 
         try:
             wininet = self._collect_wininet()
-            winhttp_display, winhttp_raw = self._collect_winhttp()
+            winhttp_display, winhttp_raw, winhttp_pac = self._collect_winhttp()
             env_proxies = self._collect_env_proxies()
             portproxy_rules = self._collect_portproxy_rules()
 
@@ -870,6 +1082,7 @@ class SuspiciousProxy:
                 wininet["manual"]
                 or wininet["pac"]
                 or winhttp_raw
+                or winhttp_pac
                 or env_proxies
                 or portproxy_rules
             )
@@ -930,24 +1143,30 @@ class SuspiciousProxy:
                                 triggers.append(msg)
                                 high_risk_triggers.add(msg)
 
-            # Evaluate PAC URL
-            pac_url = wininet["pac"]
-            if pac_url:
+            # Evaluate PAC URL(s) from WinINet and WinHTTP AdvProxy
+            seen_pacs = set()
+            for pac_url in (wininet["pac"], winhttp_pac):
+                if not pac_url or pac_url in seen_pacs:
+                    continue
+                seen_pacs.add(pac_url)
                 pac_lower = pac_url.lower()
                 if pac_lower.startswith("file:") or pac_url.startswith("\\\\"):
                     msg = f"Local/UNC PAC script ({pac_url})"
-                    triggers.append(msg)
-                    high_risk_triggers.add(msg)
+                    if msg not in triggers:
+                        triggers.append(msg)
+                        high_risk_triggers.add(msg)
                 else:
                     parsed_pac = urlparse(pac_url)
                     if parsed_pac.scheme.lower() == "http":
                         msg = f"Unencrypted HTTP PAC URL ({parsed_pac.hostname or pac_url})"
-                        triggers.append(msg)
-                        high_risk_triggers.add(msg)
+                        if msg not in triggers:
+                            triggers.append(msg)
+                            high_risk_triggers.add(msg)
                     if parsed_pac.hostname and self._is_ip_literal(parsed_pac.hostname):
                         msg = f"IP-literal PAC host ({parsed_pac.hostname})"
-                        triggers.append(msg)
-                        high_risk_triggers.add(msg)
+                        if msg not in triggers:
+                            triggers.append(msg)
+                            high_risk_triggers.add(msg)
 
             # Evaluate netsh portproxy rules
             if portproxy_rules:
@@ -1142,6 +1361,13 @@ class SuspiciousProxy:
             f"  Owner Signer: {result.get('owner_signer')}"
         )
 
+        if is_shadow_admin_profile():
+            report.append("–" * 50)
+            report.append(
+                "Note: Running under an isolated elevated/Administrator Protection profile.\n"
+                "  HKCU WinINet proxy values reflect this elevated profile, not the standard desktop user's HKCU hive."
+            )
+
         return "\n".join(report)
 
 # ===== Sensitive Paths =====
@@ -1174,6 +1400,11 @@ class SensitivePaths:
         ".ibd", ".myd", ".myi", ".frm", ".mdb", ".accdb", ".dbf",
     }
     _WEBROOT_EXTS = {".php", ".js", ".asp", ".aspx", ".config"}
+    _PUBLIC_CERT_BUNDLE_NAMES = {
+        "cacert.pem", "ca-bundle.pem", "cert.pem", "roots.pem", "curl-ca-bundle.pem",
+    }
+    _TEMP_LOW_SIGNAL_EXTS = {".db", ".sqlite", ".sqlite3", ".bak", ".bkp", ".bkf", ".dmp"}
+    _TEMPFILE_DIR_RE = re.compile(r"^tmp[a-z0-9_]{6,10}$", re.IGNORECASE)
 
     @staticmethod
     def _sys_drive():
@@ -1277,7 +1508,18 @@ class SensitivePaths:
                 object_types.add(win32security.ACCESS_DENIED_OBJECT_ACE_TYPE)
             inherit_only = getattr(win32security, "INHERIT_ONLY_ACE", 0x8)
 
-            denied_sids = set()
+            def _to_data_bits(raw_mask):
+                m = int(raw_mask) & 0xFFFFFFFF
+                bits = m & 0x00000007  # FILE_READ_DATA(0x1) | FILE_WRITE_DATA(0x2) | FILE_APPEND_DATA(0x4)
+                if m & 0x10000000:     # GENERIC_ALL
+                    bits |= 0x00000007
+                if m & 0x80000000:     # GENERIC_READ
+                    bits |= 0x00000001
+                if m & 0x40000000:     # GENERIC_WRITE
+                    bits |= 0x00000006
+                return bits
+
+            denied_masks = {}
             exposed_label = None
             shared_label = None
 
@@ -1287,15 +1529,21 @@ class SensitivePaths:
                     ace_type, ace_flags = ace[0]
                     if ace_flags & inherit_only:
                         continue
+                    ace_mask = ace[1]
                     sid = ace[4] if (ace_type in object_types and len(ace) >= 5) else ace[2]
                     sid_str = win32security.ConvertSidToStringSid(sid)
                 except (TypeError, IndexError, win32security.error):
                     continue
 
+                data_bits = _to_data_bits(ace_mask)
                 if ace_type in deny_types:
-                    denied_sids.add(sid_str)
+                    denied_masks[sid_str] = denied_masks.get(sid_str, 0) | data_bits
                     continue
-                if ace_type not in allow_types or sid_str in denied_sids:
+                if ace_type not in allow_types:
+                    continue
+                # Require at least one non-denied file data read/write/append right
+                effective_bits = data_bits & ~denied_masks.get(sid_str, 0)
+                if not effective_bits:
                     continue
 
                 if sid_str == "S-1-1-0":
@@ -1404,10 +1652,13 @@ class SensitivePaths:
         note = (rdp_info or {}).get("note") or ""
 
         # Determine risk tier
+        is_os_log_db = category == "Database & Backup" and (
+            "\\windows\\system32\\logfiles\\" in path_l or "\\windows\\logs\\" in path_l
+        )
         if acl_level == "exposed" or (rdp_info and rdp_info.get("has_password")):
             risk = "High"
         elif acl_level == "shared":
-            risk = "Medium"
+            risk = "Low" if is_os_log_db else "Medium"
         elif category == "Credentials & Keys" or ext_l == ".env" or base_l == ".env":
             # Plaintext credential/key files even with Private ACL warrant Medium attention
             if base_l in {"ntds.dit", "sam", "security", "system", "software"}:
@@ -1419,13 +1670,61 @@ class SensitivePaths:
 
         return risk, category, note
 
-    def _evaluate_match(self, path):
+    @classmethod
+    def _is_public_only_pem(cls, path):
+        """
+        Return True for public CA trust bundles or .pem files containing only public
+        certificates/keys with no PRIVATE KEY block. Fails open (False) on read errors.
+        """
+        base_l = os.path.basename(path).lower()
+        if base_l in cls._PUBLIC_CERT_BUNDLE_NAMES:
+            return True
+        try:
+            file_size = os.path.getsize(path)
+            with open(path, "rb") as fp:
+                head = fp.read(262144)
+                tail = b""
+                if file_size > 262144:
+                    fp.seek(max(0, file_size - 65536))
+                    tail = fp.read(65536)
+            sample = (head + b"\n" + tail).upper()
+            if b"PRIVATE KEY" in sample:
+                return False
+            if (
+                b"BEGIN CERTIFICATE" in sample
+                or b"BEGIN TRUSTED CERTIFICATE" in sample
+                or b"BEGIN X509 CERTIFICATE" in sample
+                or b"BEGIN PUBLIC KEY" in sample
+                or b"BEGIN RSA PUBLIC KEY" in sample
+            ):
+                return True
+        except (PermissionError, FileNotFoundError, OSError):
+            return False
+        return False
+
+    @classmethod
+    def _is_temp_dir(cls, dir_norm, sys_drive=None):
+        """Return True if normalized path is inside Windows Temp, user AppData\\Local\\Temp, or <sysdrive>\\Temp."""
+        sd = sys_drive or cls._sys_drive()
+        root_temp = os.path.normcase(os.path.join(sd, "Temp"))
+        if dir_norm == root_temp or dir_norm.startswith(root_temp + "\\"):
+            return True
+        for marker in ("\\appdata\\local\\temp", "\\windows\\temp"):
+            if dir_norm.endswith(marker) or (marker + "\\") in dir_norm:
+                return True
+        return False
+
+    def _evaluate_match(self, path, in_temp=False):
         """Evaluate a candidate file path; returns finding dict or None if skipped."""
         if self._is_symlink_or_junction(path) or not os.path.isfile(path):
             return None
 
         base_l = os.path.basename(path).lower()
         if base_l in KNOWN_BENIGN_FILES:
+            return None
+
+        _, ext_l = os.path.splitext(base_l)
+        if ext_l == ".pem" and self._is_public_only_pem(path):
             return None
 
         rdp_info = None
@@ -1435,6 +1734,9 @@ class SensitivePaths:
                 return None
 
         acl_level, acl_label = self.inspect_acl(path)
+        if in_temp and acl_level == "private" and ext_l in self._TEMP_LOW_SIGNAL_EXTS:
+            return None
+
         risk, category, note = self._classify_file(path, acl_level, acl_label, rdp_info=rdp_info)
         return {
             "target": path,
@@ -1443,6 +1745,67 @@ class SensitivePaths:
             "acl": acl_label,
             "note": note,
         }
+
+    _SYSVOL_GPP_FILES = frozenset({
+        "groups.xml", "services.xml", "scheduledtasks.xml",
+        "printers.xml", "drives.xml", "datasources.xml",
+    })
+
+    def _scan_target_directory(self, root_dir, max_depth=3, max_files=500):
+        """Bounded, cycle-safe scan for explicitly configured directory targets (e.g. SYSVOL, inetpub\\wwwroot)."""
+        findings = []
+        visited_real = set()
+        scanned_files = [0]
+        base_patterns = tuple(p.lower() for p in SENSITIVE_PATTERNS)
+        webroot_patterns = tuple(p.lower() for p in WEBROOT_SENSITIVE_PATTERNS)
+        root_norm = os.path.normcase(os.path.abspath(root_dir))
+        is_sysvol = "\\sysvol" in root_norm
+        effective_max_depth = max(max_depth, 7) if is_sysvol else max_depth
+        is_webroot = any(root_norm.endswith(m) or (m + "\\") in root_norm for m in self._WEBROOT_MARKERS)
+        active_patterns = (base_patterns + webroot_patterns) if is_webroot else base_patterns
+
+        def _walk(cur_dir, depth):
+            if depth > effective_max_depth or scanned_files[0] >= max_files:
+                return
+            try:
+                real_cur = os.path.normcase(os.path.realpath(cur_dir))
+            except OSError:
+                return
+            if real_cur in visited_real:
+                return
+            visited_real.add(real_cur)
+            try:
+                with os.scandir(cur_dir) as entries:
+                    for entry in entries:
+                        if scanned_files[0] >= max_files:
+                            return
+                        try:
+                            path = entry.path
+                            name_l = entry.name.lower()
+                            # Allow SYSVOL\domain junction inside SYSVOL root; block arbitrary junctions elsewhere
+                            is_junc = self._is_symlink_or_junction(entry)
+                            if is_junc and not (is_sysvol and depth <= 1 and name_l in ("domain", "sysvol")):
+                                continue
+                            if entry.is_file(follow_symlinks=False):
+                                scanned_files[0] += 1
+                                if name_l in KNOWN_BENIGN_FILES:
+                                    continue
+                                matched = (is_sysvol and name_l in self._SYSVOL_GPP_FILES) or any(
+                                    glob.fnmatch.fnmatch(name_l, pat) for pat in active_patterns
+                                )
+                                if matched:
+                                    item = self._evaluate_match(path)
+                                    if item is not None:
+                                        findings.append(item)
+                            elif entry.is_dir(follow_symlinks=is_junc):
+                                _walk(path, depth + 1)
+                        except (PermissionError, FileNotFoundError, OSError):
+                            continue
+            except (PermissionError, FileNotFoundError, OSError):
+                return
+
+        _walk(root_dir, 0)
+        return findings
 
     # --- SENSITIVE TARGET SCAN ---
     def check_sensitive_targets(self):
@@ -1456,6 +1819,9 @@ class SensitivePaths:
 
             for m in matches:
                 if not os.path.exists(m):
+                    continue
+                if os.path.isdir(m):
+                    results.extend(self._scan_target_directory(m))
                     continue
                 item = self._evaluate_match(m)
                 if item is not None:
@@ -1476,11 +1842,21 @@ class SensitivePaths:
 
         base_patterns = tuple(p.lower() for p in SENSITIVE_PATTERNS)
         webroot_patterns = tuple(p.lower() for p in WEBROOT_SENSITIVE_PATTERNS)
+        meipass_norm = (
+            os.path.normcase(os.path.abspath(sys._MEIPASS))
+            if hasattr(sys, "_MEIPASS") and sys._MEIPASS
+            else None
+        )
 
         def _is_webroot_dir(dir_norm):
             return any(dir_norm.endswith(m) or (m + "\\") in dir_norm for m in self._WEBROOT_MARKERS)
 
-        def safe_scan(base, depth, skip_user_profiles=True, active_patterns=base_patterns):
+        def _is_ignored_temp_subdir(name_l):
+            if self._TEMPFILE_DIR_RE.match(name_l):
+                return True
+            return any(glob.fnmatch.fnmatch(name_l, pat) for pat in IGNORED_TEMP_DIR_PATTERNS)
+
+        def safe_scan(base, depth, skip_user_profiles=True, active_patterns=base_patterns, in_temp=False):
             if depth > max_depth:
                 return
             try:
@@ -1507,16 +1883,21 @@ class SensitivePaths:
                                     continue
                                 for pat in active_patterns:
                                     if glob.fnmatch.fnmatch(name_l, pat):
-                                        item = self._evaluate_match(path)
+                                        item = self._evaluate_match(path, in_temp=in_temp)
                                         if item is not None:
                                             found.append(item)
                                         break
                             elif entry.is_dir(follow_symlinks=False):
+                                if meipass_norm and path_norm == meipass_norm:
+                                    continue
+                                if in_temp and _is_ignored_temp_subdir(entry.name.lower()):
+                                    continue
                                 safe_scan(
                                     path,
                                     depth + 1,
                                     skip_user_profiles=skip_user_profiles,
                                     active_patterns=active_patterns,
+                                    in_temp=in_temp,
                                 )
                         except (PermissionError, FileNotFoundError, OSError):
                             continue
@@ -1528,23 +1909,31 @@ class SensitivePaths:
 
         expanded_dirs = []
         seen_dirs = set()
+        fixed_drives = self.get_fixed_drives()
         for raw_base in search_dirs:
             if not raw_base:
                 continue
-            base = raw_base.format(sysdrive=sys_drive, drive=sys_drive) if "{" in raw_base else raw_base
-            candidates = glob.glob(base) if ("*" in base or "?" in base) else [base]
-            for candidate in candidates:
-                if os.path.isdir(candidate) and not self._is_symlink_or_junction(candidate):
-                    norm_dir = os.path.normcase(os.path.abspath(candidate))
-                    if norm_dir not in seen_dirs:
-                        seen_dirs.add(norm_dir)
-                        expanded_dirs.append(candidate)
+            if "{drive}" in raw_base:
+                formatted_bases = [raw_base.format(sysdrive=sys_drive, drive=drv) for drv in fixed_drives]
+            elif "{" in raw_base:
+                formatted_bases = [raw_base.format(sysdrive=sys_drive, drive=sys_drive)]
+            else:
+                formatted_bases = [raw_base]
+            for base in formatted_bases:
+                candidates = glob.glob(base) if ("*" in base or "?" in base) else [base]
+                for candidate in candidates:
+                    if os.path.isdir(candidate) and not self._is_symlink_or_junction(candidate):
+                        norm_dir = os.path.normcase(os.path.abspath(candidate))
+                        if norm_dir not in seen_dirs:
+                            seen_dirs.add(norm_dir)
+                            expanded_dirs.append(candidate)
 
         for target_dir in expanded_dirs:
             target_norm = os.path.normcase(os.path.abspath(target_dir))
             skip_profiles = not target_norm.startswith(users_prefix)
+            in_temp = self._is_temp_dir(target_norm, sys_drive=sys_drive)
             pats = (base_patterns + webroot_patterns) if _is_webroot_dir(target_norm) else base_patterns
-            safe_scan(target_dir, 0, skip_user_profiles=skip_profiles, active_patterns=pats)
+            safe_scan(target_dir, 0, skip_user_profiles=skip_profiles, active_patterns=pats, in_temp=in_temp)
 
         # Deduplicate and sort
         seen = set()
@@ -2068,45 +2457,15 @@ class SuspiciousProcesses:
     @staticmethod
     @lru_cache(maxsize=512)
     def is_microsoft_signed(exe_path):
-        """Return True only when the executable has a valid Microsoft signature."""
+        """Return True only when the executable has a valid Microsoft signature (native WinVerifyTrust, CLM-safe)."""
 
         if not exe_path or not os.path.isfile(exe_path):
             return False
 
         try:
-            command = (
-                "$sig = Get-AuthenticodeSignature -LiteralPath $env:SECUDITOR_SIG_PATH; "
-                "$publisher = ''; "
-                "if ($sig.SignerCertificate) { "
-                "$publisher = $sig.SignerCertificate.GetNameInfo("
-                "[System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, "
-                "$false) "
-                "}; "
-                "[PSCustomObject]@{Status=$sig.Status.ToString(); Publisher=$publisher} "
-                "| ConvertTo-Json -Compress"
-            )
-
-            output = subprocess.check_output(
-                [
-                    _system_exe("powershell.exe"),
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    command,
-                ],
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                env=_safe_subproc_env({"SECUDITOR_SIG_PATH": exe_path}),
-                stderr=subprocess.DEVNULL,
-                **_subproc_kwargs_hide_window()
-            )
-
-            data = json.loads(output)
-
-            publisher = data.get("Publisher", "")
-            status = data.get("Status", "")
+            sig_info = FileChecker._verify_signature_native(exe_path)
+            status = sig_info.get("status", "")
+            publisher = (sig_info.get("signer") or "").strip()
 
             return (
                 status == "Valid"
@@ -2118,15 +2477,195 @@ class SuspiciousProcesses:
                 }
             )
 
-        except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+        except Exception:
+            return False
+
+    @staticmethod
+    def _verify_msix_catalog_signature(exe_path):
+        """Verify an MSIX/WindowsApps binary atomically against its package AppxMetadata\\CodeIntegrity.cat via WinVerifyTrust."""
+        if not exe_path:
+            return False
+
+        try:
+            real_exe = os.path.realpath(exe_path)
+            if not os.path.isfile(real_exe):
+                return False
+
+            pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
+            winapps_root = os.path.realpath(os.path.join(pf, "WindowsApps"))
+            winapps_prefix = os.path.normcase(winapps_root) + os.sep
+            if not os.path.normcase(real_exe).startswith(winapps_prefix):
+                return False
+
+            rel = os.path.relpath(real_exe, winapps_root)
+            parts = rel.split(os.sep)
+            if len(parts) < 2 or not parts[0] or parts[0] in (".", ".."):
+                return False
+
+            pkg_root = os.path.join(winapps_root, parts[0])
+            cat_path = os.path.join(pkg_root, "AppxMetadata", "CodeIntegrity.cat")
+            if not os.path.isfile(cat_path):
+                return False
+
+            real_cat = os.path.realpath(cat_path)
+            if not os.path.normcase(real_cat).startswith(os.path.normcase(pkg_root) + os.sep):
+                return False
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            class _WINTRUST_CATALOG_INFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbStruct", wintypes.DWORD),
+                    ("dwCatalogVersion", wintypes.DWORD),
+                    ("pcwszCatalogFilePath", wintypes.LPCWSTR),
+                    ("pcwszMemberTag", wintypes.LPCWSTR),
+                    ("pcwszMemberFilePath", wintypes.LPCWSTR),
+                    ("hMemberFile", wintypes.HANDLE),
+                    ("pbCalculatedFileHash", ctypes.POINTER(ctypes.c_ubyte)),
+                    ("cbCalculatedFileHash", wintypes.DWORD),
+                    ("pcCatalogContext", ctypes.c_void_p),
+                    ("hCatAdmin", wintypes.HANDLE),
+                ]
+
+            class _WTD_UNION(ctypes.Union):
+                _fields_ = [("pCatalog", ctypes.POINTER(_WINTRUST_CATALOG_INFO))]
+
+            class _WINTRUST_DATA(ctypes.Structure):
+                _fields_ = [
+                    ("cbStruct", wintypes.DWORD),
+                    ("pPolicyCallbackData", ctypes.c_void_p),
+                    ("pSIPClientData", ctypes.c_void_p),
+                    ("dwUIChoice", wintypes.DWORD),
+                    ("fdwRevocationChecks", wintypes.DWORD),
+                    ("dwUnionChoice", wintypes.DWORD),
+                    ("u", _WTD_UNION),
+                    ("dwStateAction", wintypes.DWORD),
+                    ("hWVTStateData", wintypes.HANDLE),
+                    ("pwszURLReference", wintypes.LPCWSTR),
+                    ("dwProvFlags", wintypes.DWORD),
+                    ("dwUIContext", wintypes.DWORD),
+                    ("pSignatureSettings", ctypes.c_void_p),
+                ]
+
+            # WINTRUST_ACTION_GENERIC_VERIFY_V2 {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
+            action_guid = _GUID(
+                0x00AAC56B,
+                0xCD44,
+                0x11D0,
+                (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE),
+            )
+
+            kernel32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            wintrust = ctypes.WinDLL(_system_exe("wintrust.dll"), use_last_error=True)
+            wintrust.CryptCATAdminAcquireContext2.argtypes = [
+                ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p,
+                wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD,
+            ]
+            wintrust.CryptCATAdminAcquireContext2.restype = wintypes.BOOL
+            wintrust.CryptCATAdminCalcHashFromFileHandle2.argtypes = [
+                wintypes.HANDLE, wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, wintypes.DWORD,
+            ]
+            wintrust.CryptCATAdminCalcHashFromFileHandle2.restype = wintypes.BOOL
+            wintrust.CryptCATAdminReleaseContext.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            wintrust.CryptCATAdminReleaseContext.restype = wintypes.BOOL
+            wintrust.WinVerifyTrust.argtypes = [wintypes.HWND, ctypes.POINTER(_GUID), ctypes.c_void_p]
+            wintrust.WinVerifyTrust.restype = ctypes.c_long
+
+            invalid_handle = wintypes.HANDLE(-1).value
+            h_file = kernel32.CreateFileW(
+                real_exe,
+                0x80000000,  # GENERIC_READ
+                0x00000007,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+                None,
+                3,           # OPEN_EXISTING
+                0,
+                None,
+            )
+            if not h_file or h_file == invalid_handle:
+                return False
+
+            h_cat_admin = wintypes.HANDLE()
+            try:
+                if not wintrust.CryptCATAdminAcquireContext2(
+                    ctypes.byref(h_cat_admin), None, "SHA256", None, 0
+                ):
+                    return False
+
+                hash_len = wintypes.DWORD(0)
+                wintrust.CryptCATAdminCalcHashFromFileHandle2(
+                    h_cat_admin, h_file, ctypes.byref(hash_len), None, 0
+                )
+                if hash_len.value == 0 or hash_len.value > 128:
+                    return False
+
+                hash_buf = (ctypes.c_ubyte * hash_len.value)()
+                if not wintrust.CryptCATAdminCalcHashFromFileHandle2(
+                    h_cat_admin, h_file, ctypes.byref(hash_len), hash_buf, 0
+                ):
+                    return False
+
+                member_tag = "".join(f"{b:02X}" for b in hash_buf)
+
+                cat_info = _WINTRUST_CATALOG_INFO()
+                cat_info.cbStruct = ctypes.sizeof(_WINTRUST_CATALOG_INFO)
+                cat_info.pcwszCatalogFilePath = real_cat
+                cat_info.pcwszMemberTag = member_tag
+                cat_info.pcwszMemberFilePath = real_exe
+                cat_info.hMemberFile = h_file
+                cat_info.pbCalculatedFileHash = hash_buf
+                cat_info.cbCalculatedFileHash = hash_len.value
+                cat_info.hCatAdmin = h_cat_admin
+
+                def _verify_cat(revoke_checks):
+                    wtd = _WINTRUST_DATA()
+                    wtd.cbStruct = ctypes.sizeof(_WINTRUST_DATA)
+                    wtd.dwUIChoice = 2           # WTD_UI_NONE
+                    wtd.fdwRevocationChecks = revoke_checks
+                    wtd.dwUnionChoice = 2        # WTD_CHOICE_CATALOG
+                    wtd.u.pCatalog = ctypes.pointer(cat_info)
+                    wtd.dwStateAction = 1        # WTD_STATEACTION_VERIFY
+                    wtd.dwProvFlags = 0x00001000 # WTD_CACHE_ONLY_URL_RETRIEVAL
+                    try:
+                        return wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(wtd)) & 0xFFFFFFFF
+                    finally:
+                        wtd.dwStateAction = 2    # WTD_STATEACTION_CLOSE
+                        wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(wtd))
+
+                status = _verify_cat(1)          # WTD_REVOKE_WHOLECHAIN
+                if status in (0x800B010E, 0x80092012, 0x80092013):
+                    # Offline/uncached CRL: verify cryptographic hash & trusted chain without online revocation
+                    status = _verify_cat(0)      # WTD_REVOKE_NONE
+
+                return status == 0
+            finally:
+                if h_cat_admin.value:
+                    wintrust.CryptCATAdminReleaseContext(h_cat_admin, 0)
+                kernel32.CloseHandle(h_file)
+        except Exception:
             return False
 
     @staticmethod
     def _resolve_prefixes(prefixes):
-        """Resolve canonical C:\\Windows / C:\\Program Files prefixes to runtime roots and normalize."""
+        """Resolve canonical C:\\Windows / C:\\Program Files / C:\\ProgramData prefixes to runtime roots and normalize."""
         win_root = os.environ.get("SystemRoot") or r"C:\Windows"
         pf_x86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
-        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
+        prog_data = os.environ.get("ProgramData") or r"C:\ProgramData"
         resolved = []
         for raw in prefixes:
             if not raw:
@@ -2138,6 +2677,8 @@ class SuspiciousProcesses:
                 mapped = pf_x86 + raw[len("c:\\program files (x86)"):]
             elif low.startswith("c:\\program files\\") or low == "c:\\program files":
                 mapped = pf + raw[len("c:\\program files"):]
+            elif low.startswith("c:\\programdata\\") or low == "c:\\programdata":
+                mapped = prog_data + raw[len("c:\\programdata"):]
             else:
                 mapped = raw
             resolved.append(os.path.normcase(os.path.normpath(mapped)))
@@ -2177,14 +2718,31 @@ class SuspiciousProcesses:
                 if not parts[0].endswith((".exe", ".dll")) and not parts[0].startswith(("-", "/")):
                     first += r"(?:\.exe)?"
                 rest = r"\s+".join(re.escape(part) for part in parts[1:])
-                regex = re.compile(rf"(?:^|[\s\"'\\/(\[.]){first}\s+{rest}(?=$|[\s\"'();.,:\]])")
+                regex = re.compile(rf"(?:^|[\s\"'\\/(\[.:,;|&]){first}[\"']?\s+{rest}(?=$|[\s\"'();.,:\]|&])")
             else:
                 token = re.escape(parts[0])
                 if not parts[0].endswith((".exe", ".dll")):
                     token += r"(?:\.exe)?"
-                regex = re.compile(rf"(?:^|[\s\"'\\/(\[.]){token}(?=$|[\s\"'();.,:\]])")
+                regex = re.compile(rf"(?:^|[\s\"'\\/(\[.:,;|&]){token}(?=$|[\s\"'();.,:\]|&])")
             compiled.append((pat, regex))
         return compiled
+
+    _CMD_SECRET_RE = re.compile(
+        r"(?i)((?:--?|/)(?:password|passwd|pwd|pass|token|api[-_]?key|secret|auth)\s*(?:=|:|\s+)\s*|authorization:\s*bearer\s+)(?:\"[^\"]*\"|'[^']*'|\S+)"
+    )
+
+    @classmethod
+    def _format_cmdline_preview(cls, raw_cmdline, max_len=140):
+        """Return a single-line, credential-redacted, length-capped preview of a process cmdline."""
+        if not raw_cmdline:
+            return ""
+        collapsed = re.sub(r"\s+", " ", str(raw_cmdline)).strip()
+        if not collapsed:
+            return ""
+        sanitized = cls._CMD_SECRET_RE.sub(r"\1[REDACTED]", collapsed)
+        if len(sanitized) > max_len:
+            return sanitized[: max_len - 3].rstrip() + "..."
+        return sanitized
 
     # --- Indicator constants & helpers ---
     _win_fs_apis = None
@@ -2425,7 +2983,8 @@ class SuspiciousProcesses:
             except OSError:
                 continue
 
-        # 2. Winlogon Shell & Userinit (excluding Windows defaults)
+        # 2. Winlogon Shell & Userinit (excluding Windows defaults; Server Core uses cmd.exe as Shell)
+        on_server_core = secuditor_modules.is_server_core()
         try:
             with winreg.OpenKey(
                 winreg.HKEY_LOCAL_MACHINE,
@@ -2437,9 +2996,14 @@ class SuspiciousProcesses:
                     try:
                         val, _ = winreg.QueryValueEx(wl_key, val_name)
                         if isinstance(val, str):
+                            allowed_defaults = (
+                                cls._WINLOGON_DEFAULTS | {"cmd.exe", "cmd"}
+                                if (on_server_core and val_name == "Shell")
+                                else cls._WINLOGON_DEFAULTS
+                            )
                             for part in val.split(","):
                                 exe_name = cls._extract_exec_name(part)
-                                if exe_name and exe_name not in cls._WINLOGON_DEFAULTS:
+                                if exe_name and exe_name not in allowed_defaults:
                                     winlogon_execs.add(exe_name)
                     except OSError:
                         continue
@@ -2583,6 +3147,7 @@ class SuspiciousProcesses:
 
         legit_process = {p.lower() for p in LEGIT_NETWORK_APPLICATIONS}
         known_system = {p.lower() for p in KNOWN_SYSTEM_PROCESSES}
+        lolbins = {p.lower() for p in LOLBINS}
         suspicious_locations = {p.lower() for p in SUSPICIOUS_EXECUTABLE_LOCATIONS}
         system_prefixes = self._resolve_prefixes(SYSTEM_PATH_PREFIXES)
         application_prefixes = self._resolve_prefixes(APPLICATIONS_PATH_PREFIXES)
@@ -2602,21 +3167,22 @@ class SuspiciousProcesses:
         # --- Visible windows cache ---
         visible_pids = set()
 
-        try:
-            def enum_windows(hwnd, _):
-                if win32gui.IsWindowVisible(hwnd):
-                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                    visible_pids.add(pid)
+        if win32gui is not None:
+            try:
+                def enum_windows(hwnd, _):
+                    if win32gui.IsWindowVisible(hwnd):
+                        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                        visible_pids.add(pid)
 
-            win32gui.EnumWindows(enum_windows, None)
+                win32gui.EnumWindows(enum_windows, None)
 
-        except Exception:
-            pass
+            except Exception:
+                pass
 
         _extract_exec_name = self._extract_exec_name
 
-        # --- Preload scheduled tasks executables ---
-        scheduled_execs = set()
+        # --- Preload scheduled tasks executables (exe -> list of task URIs) ---
+        scheduled_execs = {}
         try:
             raw_xml = subprocess.check_output(
                 [_system_exe("schtasks"), "/query", "/xml", "ONE"],
@@ -2635,55 +3201,81 @@ class SuspiciousProcesses:
             xml_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", xml_text)
             try:
                 root = ET.fromstring(xml_text)
-                for elem in root.iter():
-                    if elem.tag.rsplit("}", 1)[-1] == "Command" and elem.text:
-                        exe_name = _extract_exec_name(elem.text)
-                        if exe_name:
-                            scheduled_execs.add(exe_name)
+                for task_elem in root.iter():
+                    if task_elem.tag.rsplit("}", 1)[-1] != "Task":
+                        continue
+                    task_uri = ""
+                    for sub in task_elem.iter():
+                        if sub.tag.rsplit("}", 1)[-1] == "URI" and sub.text and sub.text.strip():
+                            task_uri = sub.text.strip()
+                            break
+                    for sub in task_elem.iter():
+                        if sub.tag.rsplit("}", 1)[-1] == "Command" and sub.text:
+                            exe_name = _extract_exec_name(sub.text)
+                            if exe_name:
+                                bucket = scheduled_execs.setdefault(exe_name, [])
+                                if task_uri and task_uri not in bucket:
+                                    bucket.append(task_uri)
             except ET.ParseError:
-                for match in re.finditer(
-                    r"<Command\b[^>]*>(.*?)</Command>",
+                for task_m in re.finditer(
+                    r"<Task\b[^>]*>(.*?)</Task>",
                     xml_text,
                     re.IGNORECASE | re.DOTALL,
                 ):
-                    exe_name = _extract_exec_name(html.unescape(match.group(1)))
-                    if exe_name:
-                        scheduled_execs.add(exe_name)
+                    block = task_m.group(1)
+                    uri_m = re.search(r"<URI\b[^>]*>(.*?)</URI>", block, re.IGNORECASE | re.DOTALL)
+                    task_uri = html.unescape(uri_m.group(1)).strip() if uri_m else ""
+                    for match in re.finditer(
+                        r"<Command\b[^>]*>(.*?)</Command>",
+                        block,
+                        re.IGNORECASE | re.DOTALL,
+                    ):
+                        exe_name = _extract_exec_name(html.unescape(match.group(1)))
+                        if exe_name:
+                            bucket = scheduled_execs.setdefault(exe_name, [])
+                            if task_uri and task_uri not in bucket:
+                                bucket.append(task_uri)
         except Exception:
-            scheduled_execs = set()
+            scheduled_execs = {}
 
-        # --- Preload registry run key executables ---
-        registry_execs = set()
+        # --- Preload registry run key executables (exe -> list of key\value labels) ---
+        registry_execs = {}
         run_keys = [
             (
+                "HKCU",
                 winreg.HKEY_CURRENT_USER,
                 r"Software\Microsoft\Windows\CurrentVersion\Run",
                 winreg.KEY_READ,
             ),
             (
+                "HKLM",
                 winreg.HKEY_LOCAL_MACHINE,
                 r"Software\Microsoft\Windows\CurrentVersion\Run",
                 winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
             ),
             (
+                "HKLM32",
                 winreg.HKEY_LOCAL_MACHINE,
                 r"Software\Microsoft\Windows\CurrentVersion\Run",
                 winreg.KEY_READ | winreg.KEY_WOW64_32KEY,
             ),
         ]
-        for hive, path, access in run_keys:
+        for hive_label, hive, reg_path, access in run_keys:
             try:
-                with winreg.OpenKey(hive, path, 0, access) as reg_key:
+                with winreg.OpenKey(hive, reg_path, 0, access) as reg_key:
                     i = 0
                     while True:
                         try:
-                            _, value, _ = winreg.EnumValue(reg_key, i)
+                            val_name, value, _ = winreg.EnumValue(reg_key, i)
                             i += 1
                             if not isinstance(value, str):
                                 continue
                             exe_name = _extract_exec_name(value)
                             if exe_name:
-                                registry_execs.add(exe_name)
+                                label = f"{hive_label}\\...\\Run\\{val_name}" if val_name else f"{hive_label}\\...\\Run"
+                                bucket = registry_execs.setdefault(exe_name, [])
+                                if label not in bucket:
+                                    bucket.append(label)
                         except OSError:
                             break
             except Exception:
@@ -2742,7 +3334,8 @@ class SuspiciousProcesses:
 
                 total += 1
                 pname = (proc.info.get("name") or "").lower()
-                cmdline = " ".join(proc.info.get('cmdline') or []).lower()
+                raw_cmdline = " ".join(proc.info.get("cmdline") or [])
+                cmdline = raw_cmdline.lower()
                 risk = 0
                 reasons = []
 
@@ -2803,17 +3396,24 @@ class SuspiciousProcesses:
                 if matched_cmd_patterns:
                     risk += 20
 
-                    # Limit output to avoid huge reports
+                    # Include sanitized, length-capped cmdline preview
+                    cmd_preview = self._format_cmdline_preview(raw_cmdline)
+                    pat_text = ", ".join(matched_cmd_patterns[:3])
                     reasons.append(
-                        f"Suspicious cmdline ({', '.join(matched_cmd_patterns[:3])})"
+                        f"Suspicious cmdline ({pat_text}): {cmd_preview}"
+                        if cmd_preview
+                        else f"Suspicious cmdline ({pat_text})"
                     )
 
                 # --- Parent process ---
+                parent_info = None
                 try:
                     parent = proc.parent()
 
                     if parent:
                         parent_name = (parent.name() or "").lower()
+                        if parent_name:
+                            parent_info = f"{parent_name} [PID {parent.pid}]"
                         parent_list = suspicious_parents.get(pname, [])
 
                         if parent_name in parent_list or strip_extension(parent_name) in parent_list:
@@ -2837,12 +3437,26 @@ class SuspiciousProcesses:
                 pname_stem = strip_extension(pname)
                 if pname in scheduled_execs or pname_stem in scheduled_execs:
                     risk += 10
-                    reasons.append("Found in scheduled tasks")
+                    task_uris = scheduled_execs.get(pname) or scheduled_execs.get(pname_stem) or []
+                    if task_uris:
+                        shown_tasks = ", ".join(task_uris[:2])
+                        if len(task_uris) > 2:
+                            shown_tasks += f", +{len(task_uris) - 2} more"
+                        reasons.append(f"Found in scheduled tasks ({shown_tasks})")
+                    else:
+                        reasons.append("Found in scheduled tasks")
 
                 # --- Registry Run key trigger ---
                 if pname in registry_execs or pname_stem in registry_execs:
                     risk += 10
-                    reasons.append("Found in registry Run keys")
+                    run_labels = registry_execs.get(pname) or registry_execs.get(pname_stem) or []
+                    if run_labels:
+                        shown_runs = ", ".join(run_labels[:2])
+                        if len(run_labels) > 2:
+                            shown_runs += f", +{len(run_labels) - 2} more"
+                        reasons.append(f"Found in registry Run keys ({shown_runs})")
+                    else:
+                        reasons.append("Found in registry Run keys")
 
                 # --- Startup folder / RunOnce / Winlogon persistence ---
                 startup_sources = []
@@ -2892,7 +3506,22 @@ class SuspiciousProcesses:
                     children = proc.children()
                     if len(children) > 3:
                         risk += 10
-                        reasons.append("Multiple child processes")
+                        child_counts = {}
+                        for ch in children:
+                            try:
+                                cname = (ch.name() or "").lower()
+                            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                                cname = ""
+                            if cname:
+                                child_counts[cname] = child_counts.get(cname, 0) + 1
+                        if child_counts:
+                            ranked = sorted(child_counts.items(), key=lambda x: (-x[1], x[0]))
+                            parts = [f"{n} x{c}" if c > 1 else n for n, c in ranked[:3]]
+                            if len(ranked) > 3:
+                                parts.append(f"+{len(ranked) - 3} more")
+                            reasons.append(f"Multiple child processes ({len(children)}: {', '.join(parts)})")
+                        else:
+                            reasons.append(f"Multiple child processes ({len(children)})")
                 except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                     pass
 
@@ -2931,6 +3560,7 @@ class SuspiciousProcesses:
                 is_verified_system = (
                     bool(path)
                     and pname in known_system
+                    and pname not in lolbins
                     and is_windows_path
                     and self.is_microsoft_signed(path)
                 )
@@ -2978,27 +3608,21 @@ class SuspiciousProcesses:
                             if path_key in signature_cache:
                                 sig_status = signature_cache[path_key]
 
-                            # PowerShell validation
+                            # Native WinVerifyTrust validation (CLM-safe; checks Embedded, CatRoot, and MSIX catalogs)
                             else:
                                 try:
-                                    sig_status = subprocess.check_output(
-                                        [
-                                            _system_exe("powershell.exe"),
-                                            "-NoProfile",
-                                            "-NonInteractive",
-                                            "-Command",
-                                            "(Get-AuthenticodeSignature -LiteralPath $env:SECUDITOR_SIG_PATH).Status",
-                                        ],
-                                        env=_safe_subproc_env({"SECUDITOR_SIG_PATH": path}),
-                                        text=True,
-                                        timeout=10,
-                                        stderr=subprocess.DEVNULL,
-                                        **_subproc_kwargs_hide_window()
-                                    ).strip()
-
-                                    if not sig_status:
+                                    sig_info = FileChecker._verify_signature_native(path)
+                                    code_u32 = sig_info.get("status_code")
+                                    if sig_info.get("status") == "Valid" or code_u32 == 0:
+                                        sig_status = "Valid"
+                                    elif code_u32 in (0x800B0100, 0x800B0003):
+                                        sig_status = "NotSigned"
+                                    elif code_u32 == 0x80096010:
+                                        sig_status = "HashMismatch"
+                                    elif code_u32 in (0x800B0109, 0x800B010A, 0x800B010C, 0x800B0111, 0x800B0101):
+                                        sig_status = "NotTrusted"
+                                    else:
                                         sig_status = "Unknown"
-
                                 except Exception:
                                     sig_status = "Unknown"
 
@@ -3063,7 +3687,7 @@ class SuspiciousProcesses:
 
                             if 0 <= uptime < 120:
                                 risk += 10
-                                reasons.append("Recently spawned process")
+                                reasons.append(f"Recently spawned process (uptime: {int(uptime)}s)")
                         except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                             pass
 
@@ -3215,9 +3839,13 @@ class SuspiciousProcesses:
                         if path:
                             path_lower = os.path.normcase(path).lower()
 
-                            if any(location in path_lower for location in suspicious_locations) and sig_status != "Valid":
+                            matched_loc = next(
+                                (location for location in suspicious_locations if location in path_lower),
+                                None,
+                            )
+                            if matched_loc and sig_status != "Valid":
                                 risk += 10
-                                reasons.append("Executable in suspicious location")
+                                reasons.append(f"Executable in suspicious location ({matched_loc})")
 
                     except (psutil.AccessDenied, psutil.NoSuchProcess, FileNotFoundError, OSError):
                         pass
@@ -3255,9 +3883,11 @@ class SuspiciousProcesses:
                     # --- Small executable ---
                     if path:
                         try:
-                            if os.path.exists(path) and os.path.getsize(path) < 50_000:
-                                risk += 10
-                                reasons.append("Suspiciously small executable")
+                            if os.path.exists(path):
+                                exe_size = os.path.getsize(path)
+                                if exe_size < 50_000:
+                                    risk += 10
+                                    reasons.append(f"Suspiciously small executable ({exe_size / 1024:.1f} KB)")
                         except (psutil.AccessDenied, FileNotFoundError, OSError):
                             pass
 
@@ -3323,7 +3953,21 @@ class SuspiciousProcesses:
                         any(r.startswith("Suspicious cmdline") for r in reasons)
                         or has_traffic_reason
                     ):
-                        reasons.append("Potential LOLBin Execution")
+                        lolbin_triggers = []
+                        if matched_cmd_patterns:
+                            lolbin_triggers.append(f"cmdline [{', '.join(matched_cmd_patterns[:2])}]")
+                        if "Inbound + outbound communications" in reasons:
+                            lolbin_triggers.append("inbound + outbound traffic")
+                        elif "Inbound traffic detected" in reasons:
+                            lolbin_triggers.append("inbound traffic")
+                        elif "Outbound traffic detected" in reasons:
+                            lolbin_triggers.append("outbound traffic")
+                        lolbin_parts = [pname]
+                        if lolbin_triggers:
+                            lolbin_parts.append(f"trigger: {' + '.join(lolbin_triggers)}")
+                        if parent_info:
+                            lolbin_parts.append(f"parent: {parent_info}")
+                        reasons.append(f"Potential LOLBin Execution ({'; '.join(lolbin_parts)})")
                         risk += 20
 
                 # Reduce risk for verified native Windows system processes
@@ -3331,7 +3975,7 @@ class SuspiciousProcesses:
                     risk = max(risk - 20, 0)
                     reasons.append("Special system process")
 
-                elif pname in known_system and is_windows_path:
+                elif pname in known_system and pname not in lolbins and is_windows_path:
                     try:
                         exe_path = proc.exe()
                     except (psutil.Error, OSError):
@@ -3560,17 +4204,28 @@ class WebBrowserScanner:
     @staticmethod
     def _read_reg_subkey_names(hive, subkey):
         names = []
-        try:
-            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
-                idx = 0
-                while True:
-                    try:
-                        names.append(winreg.EnumKey(k, idx))
-                        idx += 1
-                    except OSError:
-                        break
-        except OSError:
-            pass
+        seen = set()
+        views = (
+            (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY)
+            if hive == winreg.HKEY_LOCAL_MACHINE
+            else (winreg.KEY_WOW64_64KEY,)
+        )
+        for view_flag in views:
+            try:
+                with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | view_flag) as k:
+                    idx = 0
+                    while True:
+                        try:
+                            sub_name = winreg.EnumKey(k, idx)
+                            idx += 1
+                            key_l = sub_name.lower()
+                            if key_l not in seen:
+                                seen.add(key_l)
+                                names.append(sub_name)
+                        except OSError:
+                            break
+            except OSError:
+                continue
         return names
 
     @staticmethod
@@ -3744,9 +4399,9 @@ class WebBrowserScanner:
 
         profiles = cls._discover_chromium_profiles(user_data)
 
-        # Read HKLM + HKCU policies
+        # Read HKCU then HKLM policies so machine (HKLM) policy takes precedence over user (HKCU)
         policies = {}
-        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
             policies.update(cls._read_reg_dict(hive, policy_key))
 
         forced_exts = []
@@ -4032,7 +4687,7 @@ class WebBrowserScanner:
         profiles = cls._discover_firefox_profiles(spec["user_data"])
 
         policies = {}
-        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
             policies.update(cls._read_reg_dict(hive, spec["policy_key"]))
 
         # Check distribution/policies.json if Firefox is installed in Program Files
@@ -4219,7 +4874,15 @@ class WebBrowserScanner:
     @classmethod
     def _format_browser_results(cls, results):
         """Format browser scan results as Option 3 compact tree cards (sorted A-Z)."""
+        shadow_admin = is_shadow_admin_profile()
         if not results:
+            if shadow_admin:
+                return (
+                    "\nNo supported web browsers detected in the current elevated profile.\n"
+                    "Note: Running under an isolated elevated/Administrator Protection profile; "
+                    "standard desktop user browser profiles are isolated by Windows.\n"
+                    "Run non-elevated to audit standard-user browser profiles."
+                )
             return "\nNo supported web browsers detected."
 
         sep = " " + ("–" * 98)
@@ -4231,6 +4894,12 @@ class WebBrowserScanner:
             f" Browsers Scanned: {len(results)}  (Attention: {att_cnt} | Clean: {clean_cnt})",
             sep,
         ]
+        if shadow_admin:
+            lines.append(
+                " Note: Running under an isolated elevated/Administrator Protection profile "
+                "(only this profile's browsers are visible)."
+            )
+            lines.append(sep)
 
         label_w = 22
         for idx, b in enumerate(results):

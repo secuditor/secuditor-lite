@@ -234,13 +234,16 @@
     "C:\\Windows\\WinSxS",
     "C:\\Windows\\servicing",
 	"C:\\Windows\\UUS",
-    "C:\\Windows\\Microsoft.NET"
+    "C:\\Windows\\Microsoft.NET",
+    "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform",
+    "C:\\Program Files\\Windows Defender"
   ],
 
   "applications_path_prefixes": [
     "C:\\Program Files",
     "C:\\Program Files (x86)",
-    "C:\\Program Files\\WindowsApps"
+    "C:\\Program Files\\WindowsApps",
+    "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform"
   ],
 
   "legit_network_applications": [
@@ -277,7 +280,13 @@
 	"widgetservice.exe",
 	"widgetboard.exe",
 	"widgets.exe",
-    "wslservice.exe"
+    "wslservice.exe",
+    "sshd.exe",
+    "w3wp.exe",
+    "sqlservr.exe",
+    "vmwp.exe",
+    "msmpeng.exe",
+    "mpdefendercoreservice.exe"
   ],
 
   "known_system_processes": [
@@ -308,7 +317,6 @@
     "textinputhost.exe",
     "fontdrvhost.exe",
     "dllhost.exe",
-    "openconsole.exe",
     "logonui.exe",
 
     "searchhost.exe",
@@ -351,7 +359,15 @@
     "mousocoreworker.exe",
     "ngciso.exe",
     "sppsvc.exe",
-    "wlms.exe"
+    "wlms.exe",
+    "msmpeng.exe",
+    "mpdefendercoreservice.exe",
+    "nissrv.exe",
+    "vmwp.exe",
+    "vmms.exe",
+    "sudo.exe",
+    "sshd.exe",
+    "w3wp.exe"
   ],
 
   "special_system_pid": [
@@ -492,13 +508,13 @@
     "{sysdrive}Users\\*\\AppData\\Local\\Temp",
     "{sysdrive}Temp",
 
-    "{sysdrive}inetpub\\wwwroot",
+    "{drive}inetpub\\wwwroot",
     "{sysdrive}xampp\\htdocs",
     "{sysdrive}wamp*\\www",
     "{sysdrive}Program Files\\Apache*\\htdocs",
     "{sysdrive}nginx\\html",
 
-    "{sysdrive}inetpub\\logs\\LogFiles",
+    "{drive}inetpub\\logs\\LogFiles",
     "{sysdrive}Windows\\Logs",
     "{sysdrive}Windows\\System32\\LogFiles"
   ],
@@ -561,6 +577,20 @@
     "desktop.ini",
     "iconcache.db",
     "ehthumbs.db"
+  ],
+
+  "ignored_temp_dir_patterns": [
+    "_mei*",
+    "pytest-of-*",
+    "pip-*",
+    "npm-*",
+    "yarn-*",
+    "pnpm-*",
+    "nugetscratch",
+    "scoped_dir*",
+    "msedge_*",
+    "chrome_*",
+    "crashpad*"
   ],
 
   "legit_issuers": [
