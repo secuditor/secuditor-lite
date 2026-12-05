@@ -50,7 +50,7 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 **Secuditor Lite** analyzes Windows systems across:
 
 - System overview & hardware analysis
-- Network configuration & LAN discovery
+- Network Configuration, Wi-Fi & LAN Discovery
 - Shared folders & permissions mapping
 - Security controls (AV, EDR, Firewall, UAC, and more)
 - Remote access & server roles analysis
@@ -88,10 +88,10 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 
 <br>
 
-*Secuditor Traffic Flow module*
+*Secuditor Wi-Fi Security Analyzer module*
 <p align="center">
   <a>
-    <img src="img/secuditor-traffic-flow-prod.png" alt="Secuditor Traffic Flow module" />
+    <img src="img/secuditor-wifi-analyzer-prod.png" alt="Secuditor Wi-Fi Analyzer module" />
   </a>
 </p>
 
