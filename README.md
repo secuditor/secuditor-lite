@@ -79,6 +79,17 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 
 ## Presentation (Windows 11)
 
+### Interface — Light & Dark Modes
+
+Secuditor Lite supports both light and dark themes.
+Switch between them directly from the toolbar.
+
+| Light Mode | Dark Mode |
+| :---: | :---: |
+| ![Light Mode](img/secuditor-lite-light.png) | ![Dark Mode](img/secuditor-lite-dark.png) |
+
+<br>
+
 *Secuditor Lite summary report*
 <p align="center">
   <a>
