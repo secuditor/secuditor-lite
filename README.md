@@ -258,7 +258,6 @@ See the following files for details:
 - **[Contributing](CONTRIBUTING.md)**
 - **[Privacy Policy](PRIVACY.md)**
 - **[Security Policy](SECURITY.md)**
-- **[TECHNICAL_OVERVIEW.md](./TECHNICAL_OVERVIEW.md)**
 
 <br>
 
