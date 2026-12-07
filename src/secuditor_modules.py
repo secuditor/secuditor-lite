@@ -793,18 +793,21 @@ def get_domain_settings():
         data["NTP"] = "Unknown"
 
     # --- Check LAPS ---
-    try:
-        installed, enabled = _check_laps()
-        if installed and enabled:
-            laps_status = "Enabled"
-        elif installed is False:
-            laps_status = "Not Detected"
-        elif installed is None:
+    if is_domain_controller():
+        laps_status = "N/A (Domain Controller)"
+    else:
+        try:
+            installed, enabled = _check_laps()
+            if installed and enabled:
+                laps_status = "Enabled"
+            elif installed is False:
+                laps_status = "Not Detected"
+            elif installed is None:
+                laps_status = "Unknown"
+            else:
+                laps_status = "Disabled"
+        except Exception:
             laps_status = "Unknown"
-        else:
-            laps_status = "Disabled"
-    except Exception:
-        laps_status = "Unknown"
 
     data["LAPS Status"] = laps_status
     data["LAPS"] = laps_status
@@ -1207,7 +1210,7 @@ class NetworkSettings:
                     "Select-Object Name, Status | ConvertTo-Json"
                 )
                 adapters_json = _run_check_output(
-                    ["powershell.exe", "-NoProfile", "-Command", ps_script], shell=False
+                    [_system_exe("powershell.exe"), "-NoProfile", "-Command", ps_script], shell=False
                 ).strip()
 
                 adapters = json.loads(adapters_json) if adapters_json else []
@@ -2812,9 +2815,10 @@ class SecuritySettings:
             pass
 
         # Read-only CLI fallback (works on Windows Server & Server Core when BitLocker feature is installed)
+        bde_exe = _system_exe("manage-bde.exe")
+        bde_installed = os.path.isfile(bde_exe)
         try:
-            bde_exe = _system_exe("manage-bde.exe")
-            if os.path.isfile(bde_exe):
+            if bde_installed:
                 bde_out = subprocess.check_output(
                     [bde_exe, "-status"],
                     shell=False, text=True, errors="ignore",
@@ -2837,6 +2841,10 @@ class SecuritySettings:
                     return "Disabled"
         except Exception:
             pass
+
+        # On Windows Server, BitLocker is an optional Server Feature; if neither PowerShell nor manage-bde is present, report N/A consistently across Desktop Experience & Server Core.
+        if is_windows_server() and not bde_installed:
+            return "N/A (Feature Not Installed)"
 
         # Fallback without requiring admin privileges via Shell.Application (desktop editions only; skip on Server Core)
         if not is_server_core():
@@ -2874,8 +2882,11 @@ class SecuritySettings:
     def check_system_restore(self):
         """
         Check if System Restore is enabled.
-        Returns: str ("Enabled", "Disabled", "Unusable (Server)", or "Unknown").
+        Returns: str ("Enabled", "Disabled", "N/A (Windows Server)", or "Unknown").
         """
+        if is_windows_server():
+            return "N/A (Windows Server)"
+
         try:
             with winreg.ConnectRegistry(None, winreg.HKEY_LOCAL_MACHINE) as hklm:
                 # 1. Group Policy override takes precedence
@@ -2909,7 +2920,7 @@ class SecuritySettings:
                         except (FileNotFoundError, TypeError, ValueError):
                             pass
                 except FileNotFoundError:
-                    return "Unusable (Server)"
+                    return "N/A"
         except Exception:
             return "Unknown"
 
@@ -3559,6 +3570,9 @@ class SecuritySettings:
             elif inactivity is not None and inactivity > 0:
                 timeout_label = f"{round(inactivity / 60)}min" if inactivity >= 60 else f"{inactivity}s"
                 result["Auto Screen Lock"] = f"Enforced ({timeout_label} inactivity timeout)"
+            elif is_server_core():
+                # Headless Server Core has no Explorer desktop shell, screensaver, or sleep lock
+                result["Auto Screen Lock"] = "N/A (Server Core)"
             elif inactivity == 0:
                 if screen_lock:
                     result["Auto Screen Lock"] = "Default (Secure screen saver lock; inactivity policy 0s)"
@@ -3754,7 +3768,9 @@ class SecuritySettings:
             ps_script = (
                 "$dg = Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGuard "
                 "-ClassName Win32_DeviceGuard -ErrorAction Stop; "
-                "if ($dg.SecurityServicesRunning -contains 2) {'Enabled'} else {'Disabled'}"
+                "if ($dg.SecurityServicesRunning -contains 2) {'Enabled'} "
+                "elseif ($null -ne $dg.AvailableSecurityProperties -and ($dg.AvailableSecurityProperties -notcontains 1)) {'Unsupported'} "
+                "else {'Disabled'}"
             )
             cim_status = None
             try:
@@ -3770,7 +3786,7 @@ class SecuritySettings:
                     startupinfo=_STARTUPINFO,
                     timeout=10,
                 ).strip().lower()
-                if out in ("enabled", "disabled"):
+                if out in ("enabled", "disabled", "unsupported"):
                     cim_status = out.capitalize()
             except Exception:
                 cim_status = None
@@ -3778,6 +3794,8 @@ class SecuritySettings:
             reg_val = _read_hvci_reg()
             if cim_status == "Enabled":
                 result["Core Isolation"] = "Enabled"
+            elif cim_status == "Unsupported":
+                result["Core Isolation"] = "N/A (Unsupported Hardware/VM)"
             elif cim_status == "Disabled":
                 if reg_val == 1:
                     result["Core Isolation"] = "Disabled (Configured, not running)"
@@ -3812,8 +3830,31 @@ class SecuritySettings:
                     if raw_macro_value is not None:
                         break
 
+                def _is_office_installed():
+                    office_keys = (
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot", winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Office\16.0\Word\InstallRoot", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Office\16.0\Word\InstallRoot", winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Office\15.0\Common\InstallRoot", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Office\15.0\Common\InstallRoot", winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Winword.exe", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+                        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\excel.exe", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+                    )
+                    for hive, kpath, access in office_keys:
+                        try:
+                            with winreg.OpenKey(hive, kpath, 0, access):
+                                return True
+                        except OSError:
+                            continue
+                    return False
+
                 if raw_macro_value is None:
-                    macro_status = "Default (System controlled)"
+                    if not _is_office_installed():
+                        macro_status = "N/A (Office Not Installed)"
+                    else:
+                        macro_status = "Default (System controlled)"
                 else:
                     try:
                         macro_value = int(str(raw_macro_value).strip())
@@ -6035,6 +6076,8 @@ class PasswordPolicy:
         Works without administrator privileges using read-only HKLM registry keys.
         Returns (is_active: bool, display_status: str).
         """
+        if is_windows_server():
+            return False, "N/A (Windows Server)"
         try:
             import win32api
             import win32con
@@ -6189,7 +6232,11 @@ class PasswordPolicy:
 
         # --- LAPS (reuse get_domain_settings result when available) ---
         cached_laps = domain_info.get("LAPS")
-        if cached_laps in ("Enabled", "Disabled", "Not Detected", "Unknown"):
+        if is_domain_controller():
+            result["LAPS"] = "N/A (Domain Controller)"
+        elif cached_laps in ("Enabled", "Disabled", "Not Detected", "Unknown") or (
+            isinstance(cached_laps, str) and cached_laps.startswith("N/A")
+        ):
             result["LAPS"] = cached_laps
         else:
             try:
@@ -6407,9 +6454,17 @@ class PasswordPolicy:
 
         hello_raw = str(policy.get("Windows Hello / PIN") or "Unknown")
         hello_active = hello_raw.startswith(("Enabled", "Active"))
-        hello_str = "Active" if hello_active else ("Off" if hello_raw == "Not Configured" else "Unknown")
+        if hello_active:
+            hello_str = "Active"
+        elif hello_raw.startswith("N/A"):
+            hello_str = "N/A"
+        elif hello_raw == "Not Configured":
+            hello_str = "Off"
+        else:
+            hello_str = "Unknown"
 
-        laps = str(policy.get("LAPS") or "Unknown")
+        laps_raw = str(policy.get("LAPS") or "Unknown")
+        laps = "N/A" if laps_raw.startswith("N/A") else laps_raw
         verdict = str(policy.get("Verdict") or "Unknown").strip()
 
         pad = " " * 19
@@ -6674,6 +6729,7 @@ class CredentialIntegrity:
         Never accesses or exposes credential secrets or SYSTEM-only SECURITY\\Cache hashes.
         """
         # 1) Domain Logon Cache Policy (CachedLogonsCount)
+        dtype = ""
         host_scope = ""
         try:
             dom = get_domain_settings()
@@ -6689,23 +6745,29 @@ class CredentialIntegrity:
             pass
 
         policy_status = "Unknown"
-        try:
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                0,
-                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-            ) as k:
-                raw_val, _ = winreg.QueryValueEx(k, "CachedLogonsCount")
-            count = int(str(raw_val).strip())
-            if count <= 0:
-                policy_status = f"Disabled (0 allowed{f'; {host_scope}' if host_scope else ''})"
-            else:
-                policy_status = f"Enabled ({count} allowed{f'; {host_scope}' if host_scope else ''})"
-        except FileNotFoundError:
-            policy_status = f"Enabled (10 default{f'; {host_scope}' if host_scope else ''})"
-        except (OSError, ValueError, TypeError):
-            policy_status = "Unknown"
+        if is_domain_controller():
+            policy_status = "N/A (Domain Controller)"
+        elif dtype not in ("Domain", "Hybrid Azure AD"):
+            scope_label = host_scope or "Local host"
+            policy_status = f"N/A ({scope_label})"
+        else:
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                    0,
+                    winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+                ) as k:
+                    raw_val, _ = winreg.QueryValueEx(k, "CachedLogonsCount")
+                count = int(str(raw_val).strip())
+                if count <= 0:
+                    policy_status = f"Disabled (0 allowed{f'; {host_scope}' if host_scope else ''})"
+                else:
+                    policy_status = f"Enabled ({count} allowed{f'; {host_scope}' if host_scope else ''})"
+            except FileNotFoundError:
+                policy_status = f"Enabled (10 default{f'; {host_scope}' if host_scope else ''})"
+            except (OSError, ValueError, TypeError):
+                policy_status = "Unknown"
 
         # 2) Run klist + vaultcmd concurrently so non-domain hosts stay responsive
         def _query_klist():

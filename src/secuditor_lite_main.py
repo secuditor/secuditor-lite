@@ -838,7 +838,7 @@ def calculate_score_with_breakdown(data):
 
     # --- System Restore ---
     def _score_system_restore():
-        if not infosec_ok:
+        if not infosec_ok or secuditor_modules.is_windows_server():
             _set_na("System Restore")
             return
 
@@ -847,8 +847,6 @@ def calculate_score_with_breakdown(data):
             _set_score("System Restore", -5, "Fail", "Restore Point", "Inactive", "Low")
         elif sys_restore.startswith("Enabled"):
             _set_score("System Restore", 5, "Pass", "Restore Point", "Enforced", "Low")
-        elif sys_restore == "Unusable (Server)":
-            _set_score("System Restore", 5, "Pass", "Restore Point", "Unusable", "Low")
         else:
             _set_na("System Restore")
 
@@ -994,9 +992,10 @@ def calculate_score_with_breakdown(data):
             _set_score("Bluetooth Component", -5, "Fail", "Remote Access", "Exposed", "Low")
         elif bluetooth.startswith("Enabled, Low Risk"):
             _set_score("Bluetooth Component", 5, "Pass", "Remote Access", "Default", "Low")
-        elif bluetooth.startswith(("Disabled", "Not Detected", "Unknown")):
+        elif bluetooth.startswith("Disabled"):
             _set_score("Bluetooth Component", 0, "Pass", "Remote Access", "Disabled", "Low")
         else:
+            # "Not Detected" (no Bluetooth radio), "Unknown", or "N/A" -> N/A
             _set_na("Bluetooth Component")
 
     _safe_section("Bluetooth Component", _score_bluetooth)
@@ -1239,7 +1238,7 @@ class OpSecGUI(tk.Tk):
         
         # --- App configuration (data/configuration.json with safe fallbacks) ---
         self.APP_NAME = get_config_value("app", "name", "Secuditor Lite")
-        self.CURRENT_VERSION = get_config_value("app", "version", "2.4.1")
+        self.CURRENT_VERSION = get_config_value("app", "version")
         self.APP_COPYRIGHT = get_config_value(
             "app", "copyright", "Copyright © 2026 Menahem Levinski. All rights reserved."
         )
@@ -1339,7 +1338,6 @@ class OpSecGUI(tk.Tk):
             psutil.cpu_percent(interval=None)
         except Exception:
             pass
-        self._start_welcome_probe()
         
         # --- window setup ---
         set_window_icon(self)
@@ -1381,31 +1379,22 @@ class OpSecGUI(tk.Tk):
         self._bind_tree_context_menu()
         self._bind_keyboard_navigation()
 
-        # --- simulate single-click on hostname node at startup ---
-        def select_hostname_node():
-            # Find the hostname node
-            for item in self.tree.get_children(''):
-                if self.tree.item(item, "text") == self.hostname:
-                    self.tree.selection_set(item)  # select the node
-                    self.tree.focus(item)          # focus the node
-                    self.tree.focus_set()          # ensure keyboard events work
+        # --- Select hostname node and render welcome screen before showing window ---
+        hostname_item = None
+        for item in self.tree.get_children(''):
+            if self.tree.item(item, "text") == self.hostname:
+                hostname_item = item
+                break
 
-                    # Create a fake event object with x, y coordinates inside the tree
-                    class Event: pass
-                    event = Event()
-                    event.x = 1
-                    
-                    bbox = self.tree.bbox(item)
+        if hostname_item is not None:
+            self.tree.selection_set(hostname_item)  # select the node
+            self.tree.focus(hostname_item)          # focus the node
+            self._on_tree_single_click()
+        else:
+            self._render_welcome_banner(include_live_pulse=True)
 
-                    if not bbox:
-                        return
-
-                    event.y = bbox[1]  # y-coordinate of the item
-                    self._on_tree_single_click(event)
-                    break
-
-        # Schedule the simulated click after GUI is ready
-        self.after(200, select_hostname_node)
+        # Start live AV/FW & Password Policy probe after welcome banner & host_pulse tag exist
+        self._start_welcome_probe()
 
         # --- startup tasks ---
         #self.after(100, self.ask_run_full_audit)
@@ -1413,6 +1402,8 @@ class OpSecGUI(tk.Tk):
         # Show window only after setup is complete
         _apply_dark_titlebar(self, dark=(self._theme_mode == "dark"))
         self.deiconify()
+        if hostname_item is not None:
+            self.after_idle(self.tree.focus_set)
 
     def _palette(self):
         return THEMES[getattr(self, "_theme_mode", "light")]
@@ -1609,18 +1600,9 @@ class OpSecGUI(tk.Tk):
                 
     def _fetch_latest_version_detail(self):
         """Fetch latest version metadata from VERSION_URL. Returns (ok, latest_version, download_url, error_kind)."""
-        version = str(self.CURRENT_VERSION).strip()
-        clean_version = re.split(r"[_\-+]", version, maxsplit=1)[0].lstrip("vV") or version
-        parts = [p for p in clean_version.split(".") if p]
-
-        if len(parts) >= 2:
-            short_version = ".".join(parts[-2:])
-        else:
-            short_version = clean_version
-
         try:
             url = f"{self.VERSION_URL}?t={int(time.time())}"
-            headers = {"User-Agent": f"Secuditor-Lite/{short_version}"}
+            headers = {"User-Agent": secuditor_loader.get_client_user_agent()}
             with requests.Session() as session:
                 session.mount("https://", _HybridSSLAdapter())
                 response = session.get(url, headers=headers, timeout=5)

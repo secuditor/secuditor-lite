@@ -40,6 +40,7 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 - Practical SSL interception and traffic flow analysis modules
 - Enhanced configuration checks and diagnostic summary
 - Structured and easy to export plain text (TXT) reports
+- User-friendly GUI with a Dark / Light mode toggle
 - More analytical capabilities with improved security insights
 
 ---
@@ -53,13 +54,13 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 - Network Configuration, Wi-Fi & LAN Discovery
 - Shared folders & permissions mapping
 - Security controls (AV, EDR, Firewall, UAC, and more)
-- Remote access & server roles analysis
+- Remote access & endpoint security analysis
 - Credential integrity & password policies
 - Domain settings & user access
 - Sensitive data and paths exposure
 - Suspicious processes and connections
 - SSL interception analysis
-- Security event log audit
+- Security Event Log Inspection
 
 ➡️ See the full Checklist: [Security Checklist](SECURITY_CHECKLIST.md)
 
@@ -79,7 +80,7 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 
 ## Presentation (Windows 11)
 
-### Interface — Light & Dark Modes
+### Interface – Light & Dark Modes
 
 Secuditor Lite supports both light and dark themes.
 Switch between them directly from the toolbar.
@@ -90,10 +91,10 @@ Switch between them directly from the toolbar.
 
 <br>
 
-*Secuditor Lite summary report*
+*Secuditor Lite – Security Audit workflow*
 <p align="center">
   <a>
-    <img src="img/secuditor-summary-report.png" alt="Secuditor Lite summary report" />
+    <img src="img/secuditor-lite-animated-prod.gif" alt="Secuditor Lite Security Audit workflow" />
   </a>
 </p>
 
@@ -123,8 +124,8 @@ Switch between them directly from the toolbar.
 ## Getting Started – Windows Release
 
 ### 1️⃣ Download
-- #### [SecuditorLite_2.4.5.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.4.5/SecuditorLite_2.4.5.zip) (21.9 MB)
-- **SHA-256:** 9e1f65657618208b5e6748958a2cf22035c3f584c5329cdaf59fc2a27299b992
+- #### [SecuditorLite_2.4.6.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.4.6/SecuditorLite_2.4.6.zip) (21.9 MB)
+- **SHA-256:** 5964893db54593476d8055aeacd1f254efe1285bd72d2cbb1b94a84d656f8292
 
 ### 2️⃣ Extract & Run
 - Unzip the file

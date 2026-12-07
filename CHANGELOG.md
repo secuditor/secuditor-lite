@@ -3,7 +3,17 @@ All notable changes to **Secuditor Lite** are documented in this file.
 
 ---
 
-## [2.4.5] – 2026-12-04 Latest
+## [2.4.6] – 2026-12-07 Latest
+- Added PE `OriginalFilename` masquerading detection to the Scan Suspicious Activity module
+- Added token and privilege anomaly checks (`SeDebugPrivilege` and `SYSTEM` user-path execution)
+- Added signed-host DLL sideloading detection for unsigned System32-named DLLs
+- Added PowerShell Base64 payload decoding and command-line escape obfuscation detection
+- Added UNC / SMB / WebDAV network share execution and Windows Defender exclusion checks
+- Minor code cleanup, bug fixes, and security improvements
+
+---
+
+## [2.4.5] – 2026-12-04
 - Added a Wi-Fi Security Analyzer module accessible from the toolbar
 - Added a File Integrity Scanner module accessible from the toolbar
 - Added a Dark / Light Mode toggle button to the toolbar
@@ -99,18 +109,18 @@ All notable changes to **Secuditor Lite** are documented in this file.
 ## [2.2.5] – 2026-07-21 
 - Added a new LAN Scanner module with toolbar button integration
 - Enhanced local network device detection and port auditing capabilities
-- UI text and terminology improvements
+- UI improvements and terminology updates
 
 ---
 
 ## [2.2.4] – 2026-06-22
 - Resolved internal logging timestamp issues
-- IP discovery error in the Gateway Discovery module fixed
+- Fixed an IP discovery error in the Gateway Discovery module
 
 ---
 
 ## [2.2.3] – 2026-06-06
-- Data Execution Prevention (DEP) check added to Endpoint Security 
+- Added a Data Execution Prevention (DEP) check to Endpoint Security
 - Corrected DCOM status output in the summary report
 
 ---
@@ -132,7 +142,7 @@ All notable changes to **Secuditor Lite** are documented in this file.
 
 ## [2.2.0] – 2026-05-10
 - Added a report building window (via Tk) with selectable views
-- Auto Screen Lock check added to Endpoint Security
+- Added an Auto Screen Lock check to Endpoint Security
 - UI text and terminology improvements
 - Removed pillow dependency, reducing executable size from 28 MB to 21 MB
 
@@ -205,30 +215,30 @@ All notable changes to **Secuditor Lite** are documented in this file.
 
 ## [2.1.1] – 2026-02-01
 - Cache based module performance optimization
-- Enhanced speed test module performance and visuals
-- Resolved navigation issue when jumping from report to categories
+- Enhanced the speed test module's performance and visuals
+- Resolved a navigation issue when jumping from the report to individual categories
 
 ---
 
 ## [2.1.0] – 2026-01-28
 - Added speed test feature to measure internet throughput
-- Added navigation links from the summary report for quick navigation
+- Added navigation links to the summary report for quicker navigation
 - Added NTP remote server detection feature
 - Added WinRM remote access detection feature
-- Optimized formatting in several categories
+- Optimized formatting across several categories
 - UI improvements and updates
 
 ---
 
 ## [2.0.9] – 2026-01-24
-- Minor performance optimizations
-- Reshaped some report elements output
+- Minor UI and performance optimizations
+- Restructured some report elements and output
 
 ---
 
 ## [2.0.8] – 2026-01-16
 - Renamed the software from **Secuditor Free** to **Secuditor Lite**
-- Extended FTP server feature detection capabilities
+- Extended the FTP server feature detection capabilities
 
 ---
 
@@ -249,15 +259,14 @@ All notable changes to **Secuditor Lite** are documented in this file.
 - Added DNS server feature check
 - Added WINS server feature check
 - Added MSMQ server feature check
-- Password policy history check enhanced
+- Enhanced password policy history check
 - Updated main window features description
 
 ---
 
 ## [2.0.4] – 2025-12-30
-- Added MS-SQL server feature check
-- Updated UI button and description
-- Minor EULA (Section 1) wording changes
+- Added an MS-SQL server feature check
+- Updated UI buttons and descriptions for improved clarity
 
 ---
 
@@ -271,7 +280,7 @@ All notable changes to **Secuditor Lite** are documented in this file.
 ## [2.0.2] – 2025-12-20
 - Redesigned the UI main screen visuals
 - Optimized threat intelligence processing
-- Event logs display issue resolved
+- Resolved an issue with event log display
 
 ---
 
@@ -279,7 +288,7 @@ All notable changes to **Secuditor Lite** are documented in this file.
 - Added SNMP server feature check
 - Added Rsync server feature check
 - Improved the suspicious process detection mechanism
-- Resolved password expiration output issue
+- Resolved an issue with password expiration reporting
 
 ---
 
@@ -287,21 +296,21 @@ All notable changes to **Secuditor Lite** are documented in this file.
 - Added NTLM policy evaluation
 - Added PATH environment variable integrity check
 - Added PowerShell script policy analysis
-- Resolved conflicts between **Single Run** and **Run All** actions
+- Resolved conflicts between Single Run and Run All actions
 - Fixed multiple issues affecting the logging system
 
 ---
 
 ## [1.9.9] – 2025-11-21
-- Network gateway report issue resolved
-- SSL/TLS interception bug fixed
+- Resolved an issue with the network gateway report
+- Fixed an SSL/TLS interception bug
 - Secure Boot module now runs without requiring administrative privileges
 
 ---
 
 ## [1.9.8] – 2025-11-12
-- Added descriptive text for toolbar buttons
-- Resolved Windows core isolation check issue
+- Added descriptive text for the toolbar buttons
+- Fixed an issue with the Windows Core Isolation check
 
 ---
 

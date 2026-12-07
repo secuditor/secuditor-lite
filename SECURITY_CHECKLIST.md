@@ -1,4 +1,4 @@
-# Secuditor Lite 2.4.5 – Security Checks & Diagnostics
+# Secuditor Lite 2.4.6 – Security Checks & Diagnostics
 
 This file lists the structured and comprehensive security audit elements that **Secuditor Lite** checks on Windows systems, helping identify misconfigurations, vulnerabilities, and potential risks across **endpoint, network, and operational security layers**.
 
@@ -81,18 +81,18 @@ For complete and accurate results, the tool should be run with **administrator p
 ### 🛡️ Endpoint Security Settings
 - Antivirus & third-party Endpoint Protection status (WMI `SecurityCenter2` on client SKUs; native service-based Defender & enterprise EDR detection on Windows Server 2025/Server editions)
 - Host-based Firewall status (On / Off) and activity
-- Auto Screen Lock timeout & lock-on-resume configuration
+- Auto Screen Lock timeout & lock-on-resume configuration (`N/A` on headless Server Core without inactivity GPO)
 - User Account Control (UAC) prompt policy
-- Core Isolation / Memory Integrity (HVCI)
+- Core Isolation / Memory Integrity (HVCI; `N/A` on unsupported hardware/VMs)
 - Microsoft Defender Attack Surface Reduction (ASR) rules summary
 - PowerShell execution policy review
 - Windows Anonymous Access restrictions
 - Data Execution Prevention (DEP) support policy
-- BitLocker Drive Encryption status across fixed volumes
-- Office macro security policy (VBAWarnings)
+- BitLocker Drive Encryption status across fixed volumes (`N/A` on Windows Server when feature is not installed)
+- Office macro security policy (`VBAWarnings`; `N/A` when Office is not installed)
 - Removable storage (USBSTOR) and USB AutoRun (NoDriveTypeAutoRun) checks
 - UEFI Secure Boot configuration check
-- Windows System Restore status and policy
+- Windows System Restore status and policy (`N/A` on Windows Server)
 
 ---
 
@@ -112,7 +112,7 @@ For complete and accurate results, the tool should be run with **administrator p
 - Audit of local user accounts, groups, and assigned roles
 - Detection of privileged and administrative accounts
 - Identification of Workgroup, Active Directory, Azure AD, and Hybrid domain environments
-- LAPS (Local Administrator Password Solution) status and activity
+- LAPS (Local Administrator Password Solution) status and activity (`N/A` on Domain Controllers)
 - NTLM authentication policy and enforcement configuration analysis
 
 ---
@@ -121,7 +121,7 @@ For complete and accurate results, the tool should be run with **administrator p
 - Password length, complexity, and character requirement validation (using modern `DsGetDcNameW` and direct local query on Domain Controllers)
 - Password expiration, history, and reuse policy analysis
 - Account lockout thresholds, reset timers, and lockout duration review
-- Windows Hello / PIN & Biometrics sign-in enrollment check (read-only HKLM)
+- Windows Hello / PIN & Biometrics sign-in enrollment check (read-only HKLM; `N/A` on Windows Server)
 - Identification of weak or legacy authentication configurations
 - Overall assessment of domain-level password policy strength
 
@@ -130,7 +130,7 @@ For complete and accurate results, the tool should be run with **administrator p
 ### 🪪 Credential Integrity
 - Credential Guard status and virtualization-based security enforcement check (Domain Controller-aware)
 - LSASS Protected Process Light (`RunAsPPL` / `RunAsPPLBoot`), binary integrity, and WDigest plaintext logon policy
-- Non-admin Cached Credentials audit (`CachedLogonsCount`, Kerberos ticket cache via `klist`, and Windows Credential Vault via `vaultcmd`)
+- Non-admin Cached Credentials audit (`CachedLogonsCount` on AD member hosts / `N/A` on Domain Controllers & Workgroup hosts, Kerberos ticket cache via `klist`, and Windows Credential Vault via `vaultcmd`)
 
 ---
 
@@ -162,12 +162,15 @@ For complete and accurate results, the tool should be run with **administrator p
 ---
 
 ### ⚙️ Process & Connection
-- Detection of suspicious processes and binaries based on behavior and execution patterns
-- Digital signature validation of active processes, including non-system processes and official Windows system processes.
-- Correlation of processes with network activity to identify suspicious communications
-- Detection of unusual external connections, including connections involving commonly abused ports
-- DLL/module anomalies, high file entropy, small suspicious binaries, persistence (Scheduled Tasks / Registry Run keys)
-- LOLBin network/cmdline activity, wildcard listeners, and outbound connections on flagged remote ports
+- Detection of suspicious processes and binaries based on behavior, execution context, and risk scoring
+- Native `WinVerifyTrust` digital signature validation of active processes (Embedded, `CatRoot`, and MSIX) with verified kernel minimal-process filtering
+- PE `OriginalFilename` / `InternalName` masquerading detection (catches renamed LOLBins and system utilities)
+- Process token and privilege anomaly checks (`SeDebugPrivilege` enabled on non-system binaries and `NT AUTHORITY\SYSTEM` executing from user-writable paths)
+- Signed-host DLL sideloading detection (unsigned or invalidly signed System32-named DLLs loaded from the host binary's directory) and DLL/module location anomalies
+- PowerShell `-EncodedCommand` Base64 payload decoding, command-line escape obfuscation (`^` / `` ` ``), and Office / IIS / SQL / web / WMI server-side parent-chain detection
+- Persistence correlation across Scheduled Tasks, Registry Run/RunOnce, Windows Services (Registry + recent Event ID `7045`), Startup folders, IFEO `Debugger`, Winlogon, and WMI event subscriptions
+- UNC / SMB / WebDAV remote share execution, NTFS Alternate Data Streams (ADS), removable-drive execution, deleted/ghost executables, Mark-of-the-Web, high file entropy, small suspicious binaries, and Windows Defender exclusion correlation
+- Correlation of processes with network activity, wildcard listeners, suspicious remote ports, private executable memory (`VirtualQueryEx`), and LOLBin execution
 
 ---
 

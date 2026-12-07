@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "Secuditor Lite",
-    "version": "2.4.5",
+    "version": "2.4.6",
     "copyright": "Copyright © 2026 Menahem Levinski. All rights reserved.",
     "default_theme": "light"
   },
@@ -16,6 +16,6 @@
     "version_url": "https://updates.secuditor.com/version.json",
     "oui_version_url": "https://updates.secuditor.com/oui-version.json",
     "oui_csv_url": "https://updates.secuditor.com/oui.csv",
-    "oui_client_version": "4.5"
+    "oui_client_version": "4.6"
   }
 }

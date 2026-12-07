@@ -20,7 +20,7 @@ import requests
 _DEFAULT_CONFIG = {
     "app": {
         "name": "Secuditor Lite",
-        "version": "2.4.5",
+        "version": "2.4.6",
         "copyright": "Copyright © 2026 Menahem Levinski. All rights reserved.",
         "default_theme": "light",
     },
@@ -35,7 +35,7 @@ _DEFAULT_CONFIG = {
         "version_url": "https://updates.secuditor.com/version.json",
         "oui_version_url": "https://updates.secuditor.com/oui-version.json",
         "oui_csv_url": "https://updates.secuditor.com/oui.csv",
-        "oui_client_version": "4.5",
+        "oui_client_version": "4.6",
     },
 }
 
@@ -115,6 +115,18 @@ _raw_oui_ver_url = get_config_value("updates", "oui_version_url", _DEFAULT_CONFI
 _raw_oui_csv_url = get_config_value("updates", "oui_csv_url", _DEFAULT_CONFIG["updates"]["oui_csv_url"])
 
 UPVER = get_config_value("updates", "oui_client_version", _DEFAULT_CONFIG["updates"]["oui_client_version"])
+
+
+def get_client_user_agent():
+    """Return the canonical Secuditor-Lite User-Agent using updates.oui_client_version."""
+    ver = str(
+        get_config_value(
+            "updates",
+            "oui_client_version",
+            UPVER or _DEFAULT_CONFIG["updates"]["oui_client_version"],
+        )
+    ).strip()
+    return f"Secuditor-Lite/{ver}" if ver else "Secuditor-Lite"
 OUI_RESOURCE_URL = _raw_oui_ver_url if _is_safe_oui_url(_raw_oui_ver_url) else _DEFAULT_CONFIG["updates"]["oui_version_url"]
 OUI_CSV_URL = _raw_oui_csv_url if _is_safe_oui_url(_raw_oui_csv_url) else _DEFAULT_CONFIG["updates"]["oui_csv_url"]
 def _resolve_oui_db_path():
@@ -152,7 +164,7 @@ def _connect():
 
 def _read_resource (timeout=4):
     headers = {
-        "User-Agent": f"Secuditor-Lite/{UPVER}",
+        "User-Agent": get_client_user_agent(),
     }
 
     response = requests.get(
@@ -310,7 +322,7 @@ def update_oui_cache(timeout=8):
 
         response = requests.get(
             url,
-            headers={"User-Agent": f"Secuditor-Lite/{UPVER}"},
+            headers={"User-Agent": get_client_user_agent()},
             timeout=timeout,
         )
         response.raise_for_status()

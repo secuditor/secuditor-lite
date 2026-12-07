@@ -81,85 +81,151 @@
     "powershell.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
       "onenote.exe",
       "mspub.exe",
-      "visio.exe"
+      "visio.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "pwsh.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
       "onenote.exe",
       "mspub.exe",
-      "visio.exe"
+      "visio.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "cmd.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
       "onenote.exe",
       "mspub.exe",
-      "visio.exe"
+      "visio.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "rundll32.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
-      "onenote.exe"
+      "onenote.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "regsvr32.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
-      "onenote.exe"
+      "onenote.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "mshta.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
-      "onenote.exe"
+      "onenote.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "wscript.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
-      "onenote.exe"
+      "onenote.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "cscript.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
-      "onenote.exe"
+      "onenote.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "certutil.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
-      "onenote.exe"
+      "onenote.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "bitsadmin.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
-      "onenote.exe"
+      "onenote.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ],
     "curl.exe": [
       "winword.exe",
       "excel.exe",
+      "powerpnt.exe",
       "outlook.exe",
       "acrord32.exe",
-      "onenote.exe"
+      "onenote.exe",
+      "w3wp.exe",
+      "sqlservr.exe",
+      "httpd.exe",
+      "nginx.exe",
+      "wmiprvse.exe"
     ]
   },
 
@@ -416,6 +482,55 @@
 	"makecab.exe",
 	"dfsvc.exe",
 	"odbcconf.exe"
+  ],
+
+  "user_writable_path_markers": [
+    "\\users\\",
+    "\\temp\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "\\public\\",
+    "\\perflogs\\"
+  ],
+
+  "benign_pe_renames": [
+    ["pwsh.exe", "powershell.exe"],
+    ["openconsole.exe", "conhost.exe"],
+    ["pythonw.exe", "python.exe"],
+    ["py.exe", "python.exe"]
+  ],
+
+  "sideload_target_dlls": [
+    "version.dll",
+    "winmm.dll",
+    "dbghelp.dll",
+    "dbgcore.dll",
+    "wtsapi32.dll",
+    "cryptsp.dll",
+    "msimg32.dll",
+    "profapi.dll",
+    "userenv.dll",
+    "netapi32.dll",
+    "dwmapi.dll",
+    "uxtheme.dll",
+    "propsys.dll",
+    "secur32.dll",
+    "urlmon.dll",
+    "winhttp.dll",
+    "wininet.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "dwrite.dll",
+    "dxgi.dll",
+    "d3d11.dll",
+    "cryptbase.dll",
+    "ntmarta.dll",
+    "shcore.dll",
+    "iphlpapi.dll",
+    "wsock32.dll",
+    "edputil.dll",
+    "textshaping.dll"
   ],
 
   "sensitive_path_templates": [
