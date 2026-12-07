@@ -51,7 +51,7 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 **Secuditor Lite** analyzes Windows systems across:
 
 - System overview & hardware analysis
-- Network Configuration, Wi-Fi & LAN Discovery
+- Network configuration, Wi-Fi & LAN discovery
 - Shared folders & permissions mapping
 - Security controls (AV, EDR, Firewall, UAC, and more)
 - Remote access & endpoint security analysis
@@ -60,7 +60,7 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 - Sensitive data and paths exposure
 - Suspicious processes and connections
 - SSL interception analysis
-- Security Event Log Inspection
+- Security event log inspection
 
 ➡️ See the full Checklist: [Security Checklist](SECURITY_CHECKLIST.md)
 

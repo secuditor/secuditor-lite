@@ -72,7 +72,7 @@ For complete and accurate results, the tool should be run with **administrator p
 
 ### 🔎 File Integrity Scanner / Filescan (Toolbar)
 - Strictly read-only streaming cryptographic hash computation (`SHA-256`, `SHA-1`, `MD5`) and Shannon entropy analysis
-- Native `WinVerifyTrust` digital signature verification across Embedded Authenticode, Windows System Catalog (`CatRoot`), and MSIX `CodeIntegrity.cat` with certificate signer, issuer, thumbprint, validity, and timestamp details
+- Native `WinVerifyTrust` digital signature verification, Windows System Catalog (`CatRoot`), and MSIX `CodeIntegrity.cat` with certificate signer, issuer, thumbprint, validity, and timestamp details
 - Static PE header & section parser (architecture, subsystem, compile timestamp, RWX sections, packer section indicators, per-section entropy)
 - Optional user-initiated hash-only VirusTotal lookup link (never uploads files)
 
@@ -169,7 +169,7 @@ For complete and accurate results, the tool should be run with **administrator p
 - Signed-host DLL sideloading detection (unsigned or invalidly signed System32-named DLLs loaded from the host binary's directory) and DLL/module location anomalies
 - PowerShell `-EncodedCommand` Base64 payload decoding, command-line escape obfuscation (`^` / `` ` ``), and Office / IIS / SQL / web / WMI server-side parent-chain detection
 - Persistence correlation across Scheduled Tasks, Registry Run/RunOnce, Windows Services (Registry + recent Event ID `7045`), Startup folders, IFEO `Debugger`, Winlogon, and WMI event subscriptions
-- UNC / SMB / WebDAV remote share execution, NTFS Alternate Data Streams (ADS), removable-drive execution, deleted/ghost executables, Mark-of-the-Web, high file entropy, small suspicious binaries, and Windows Defender exclusion correlation
+- UNC / SMB / WebDAV remote share execution, NTFS Alternate Data Streams (ADS), removable-drive execution, deleted/ghost executables, Mark-of-the-Web, high file entropy, small suspicious binaries
 - Correlation of processes with network activity, wildcard listeners, suspicious remote ports, private executable memory (`VirtualQueryEx`), and LOLBin execution
 
 ---
