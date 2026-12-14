@@ -353,21 +353,23 @@ def _create_dark_scrolled_text(parent, horiz_scroll=False, palette=None, **text_
 
     return container, text
 
-import requests, json, logging, time, psutil
+import requests, json, logging, time, psutil, html
 import sys, io, re, os, posixpath, webbrowser, subprocess
+from pathlib import Path
 import socket, ssl, ipaddress, traceback
 import ctypes, types
 from ctypes import wintypes
 import threading
 import tkinter as tk
 
-from tkinter import ttk, scrolledtext, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox
 from urllib.parse import urlparse, unquote
 from requests.adapters import HTTPAdapter
 from datetime import datetime
 
 from secuditor_utilities import (
     TrafficFlow,
+    PingTool,
     LanScanner,
     WifiAuditor,
     FileChecker,
@@ -400,6 +402,7 @@ from secuditor_modules import (
     CredentialIntegrity,
     WindowsEvents,
     WindowsUpdates,
+    WindowsEnvironment,
 )
 
 import secuditor_loader
@@ -478,10 +481,6 @@ def _parse_version_parts(version):
     has_suffix = bool(m.group(2))
     return nums, has_suffix
 
-def _parse_version_tuple(version):
-    nums, _ = _parse_version_parts(version)
-    return nums
-
 def _is_newer_version(latest, current) -> bool:
     latest_t, _ = _parse_version_parts(latest)
     current_t, _ = _parse_version_parts(current)
@@ -513,7 +512,7 @@ class _HybridSSLAdapter(HTTPAdapter):
         return super().proxy_manager_for(*args, **kwargs)
 
 
-def check_transmission_port(url: str, timeout: int = 4):
+def check_transmission_port(url: str, timeout: int = 2):
     target_url = url if "://" in url else f"http://{url}"
     parsed = urlparse(target_url)
     host = parsed.hostname
@@ -636,12 +635,12 @@ def calculate_score_with_breakdown(data):
             logging.warning("[Score Calculation] %s failed: %s", name, e)
             _set_na(name)
 
-    def _score_interception_verdict(name, verdict_val, legit_points):
+    def _score_interception_verdict(name, verdict_val):
         verdict_norm = _as_str(verdict_val).strip().title()
         if verdict_norm == "Not Detected":
-            _set_score(name, 5, "Pass", "Network Security", "NoDetect", "Med")
+            _set_score(name, 0, "Pass", "Network Security", "NoDetect", "Med")
         elif verdict_norm == "Likely Legitimate":
-            _set_score(name, legit_points, "Pass", "Network Security", "Complies", "Med")
+            _set_score(name, 0, "Pass", "Network Security", "Complies", "Med")
         elif verdict_norm == "Suspicious":
             _set_score(name, -15, "Fail", "Network Security", "Detected", "Med")
         elif verdict_norm == "Unknown":
@@ -704,16 +703,26 @@ def calculate_score_with_breakdown(data):
             _set_na("Host-based Firewall")
             return
 
-        fw = _as_str(infosec.get("Host-based Firewall", "Unknown"))
-        if "(" in fw and ")" in fw:
-            status = fw.split("(")[-1].strip(")")
+        fw = _as_str(infosec.get("Host-based Firewall", "Unknown")).strip()
+        m_fw = re.match(
+            r"^(.*?)\s*\((Off|On \(Weak Rules\)|Partially \(Weak Rules\)|Partially|On)\)\s*$",
+            fw,
+        )
+        if m_fw:
+            controller = m_fw.group(1).strip() or fw
+            status = m_fw.group(2).strip()
+        elif "(" in fw and ")" in fw:
+            controller, rest = fw.rsplit("(", 1)
+            controller = controller.strip()
+            status = rest.rsplit(")", 1)[0].strip()
         else:
+            controller = fw
             status = fw
-
-        controller = fw.split("(")[0].strip() if "(" in fw else fw
 
         if status == "Off":
             _set_score("Host-based Firewall", -10, "Fail", controller, "Inactive", "Med")
+        elif status in ("On (Weak Rules)", "Partially (Weak Rules)"):
+            _set_score("Host-based Firewall", -10, "Fail", controller, "Exposed", "Med")
         elif status == "Partially":
             _set_score("Host-based Firewall", 0, "Pass", controller, "Operates", "Med")
         elif status == "On":
@@ -796,13 +805,31 @@ def calculate_score_with_breakdown(data):
         if uac.startswith(("Prompt for consent", "Prompt for credentials")):
             _set_score("Elevation Prompt", 5, "Pass", "UAC Protection", "Enforced", "Med")
 
-        elif uac == "Unknown":
-            _set_na("Elevation Prompt")
-
-        else:
+        elif uac == "Disabled" or uac.startswith(("Without prompting", "Invalid")):
             _set_score("Elevation Prompt", -15, "Fail", "UAC Protection", "Inactive", "Med")
 
+        else:
+            _set_na("Elevation Prompt")
+
     _safe_section("Elevation Prompt", _score_uac)
+
+    # --- Credential Security (LSA Protection) ---
+    def _score_lsa_protection():
+        if "Credential_Integrity" in failed_checks:
+            _set_na("Credential Security")
+            return
+
+        cred = CredentialIntegrity()
+        lsa_prot = _as_str(cred.check_lsa_protection()).strip()
+
+        if lsa_prot.startswith("Enabled"):
+            _set_score("Credential Security", 5, "Pass", "LSA Protection", "Enforced", "Med")
+        elif lsa_prot.startswith("Disabled"):
+            _set_score("Credential Security", -10, "Fail", "LSA Protection", "Inactive", "Med")
+        else:
+            _set_na("Credential Security")
+
+    _safe_section("Credential Security", _score_lsa_protection)
 
     # --- Core Isolation ---
     def _score_core_isolation():
@@ -868,15 +895,22 @@ def calculate_score_with_breakdown(data):
 
     _safe_section("Disk Encryption", _score_bitlocker)
 
-    # --- LAPS Protection ---
+    # --- LAPS Protection & Domain Settings ---
+    domain_set = {}
+    domain_ok = False
+    if "Domain_Settings" not in failed_checks:
+        try:
+            domain_set = ensure_dict(get_domain_settings())
+            domain_ok = True
+        except Exception as e:
+            logging.warning("[Score Calculation] DomainSettings failed: %s", e)
+
     def _score_laps():
-        if "Domain_Settings" in failed_checks:
+        if not domain_ok:
             _set_na("LAPS Protection")
             return
 
-        domain_set = ensure_dict(get_domain_settings())
-        laps = _as_str(domain_set.get("LAPS", "Not Detected"), default="Not Detected")
-        domain_type = _as_str(domain_set.get("Type", ""), default="").strip()
+        laps = _as_str(domain_set.get("LAPS", "Unknown"), default="Unknown")
 
         if laps == "Enabled":
             _set_score("LAPS Protection", 5, "Pass", "Enterprise Related", "Enforced", "Med")
@@ -889,29 +923,6 @@ def calculate_score_with_breakdown(data):
             _set_na("LAPS Protection")
 
     _safe_section("LAPS Protection", _score_laps)
-
-    # --- Credential Guard ---
-    def _score_credential_guard():
-        if "Credential_Integrity" in failed_checks:
-            _set_na("Credential Guard")
-            return
-
-        cred = CredentialIntegrity()
-        credential_gua = _as_str(cred.check_credential_guard()).strip()
-        credential_pro = _as_str(cred.check_lsass_protection())
-
-        if credential_pro == "Enabled (Protected Process Light)" and credential_gua == "Enabled":
-            _set_score("Credential Guard", 5, "Pass", "Enterprise Related", "Enforced", "Med")
-        elif credential_gua in (
-            "Unknown",
-            "Not supported by current Windows edition",
-            "Not supported on Domain Controllers",
-        ):
-            _set_na("Credential Guard")
-        else:
-            _set_score("Credential Guard", -10, "Fail", "Enterprise Related", "Inactive", "Med")
-
-    _safe_section("Credential Guard", _score_credential_guard)
 
     # --- Domain Settings & Password Policy ---
     policy = {}
@@ -926,11 +937,23 @@ def calculate_score_with_breakdown(data):
 
     def _score_domain_settings():
         nonlocal directory
-        if not policy_ok:
+        if not domain_ok:
             _set_na("Domain Settings")
+            if policy_ok:
+                aff_fb = re.sub(
+                    r"\(.*?\)", "", _as_str(policy.get("Policy Affiliation", "Unknown"))
+                ).strip().casefold()
+                if aff_fb in ("hybrid azure ad", "hybrid entra id"):
+                    directory = "Hybrid Entra ID"
+                elif aff_fb in ("azure ad", "entra id"):
+                    directory = "Microsoft Entra ID"
+                elif aff_fb.startswith("domain"):
+                    directory = "Active Directory"
+                elif aff_fb.startswith(("workgroup", "local")):
+                    directory = "Workgroup (Local)"
             return
 
-        affiliation_full = _as_str(policy.get("Policy Affiliation", "Unknown")).strip()
+        affiliation_full = _as_str(domain_set.get("Type", "Unknown")).strip()
         cleaned = re.sub(r"\(.*?\)", "", affiliation_full).strip()
         cleaned_l = cleaned.casefold()
 
@@ -943,12 +966,12 @@ def calculate_score_with_breakdown(data):
         elif cleaned_l.startswith("domain"):
             directory = "Active Directory"
             _set_score("Domain Settings", 0, "Pass", directory, "Managed", "Med")
-        elif cleaned_l.startswith("workgroup"):
+        elif cleaned_l.startswith(("workgroup", "local")):
             directory = "Workgroup (Local)"
             _set_score("Domain Settings", 0, "Pass", directory, "Default", "Med")
         else:
             directory = "Unknown"
-            _set_score("Domain Settings", 0, "Pass", directory, "Default", "Med")
+            _set_na("Domain Settings")
 
     _safe_section("Domain Settings", _score_domain_settings)
 
@@ -959,7 +982,7 @@ def calculate_score_with_breakdown(data):
 
         verdict = _as_str(policy.get("Verdict", "Unknown"))
         if verdict == "Weak":
-            _set_score("Password Policy", -40, "Fail", directory, "Minimal", "Hvy")
+            _set_score("Password Policy", -30, "Fail", directory, "Minimal", "Hvy")
         elif verdict == "Moderate":
             _set_score("Password Policy", 0, "Pass", directory, "Moderate", "Hvy")
         elif verdict == "Strong":
@@ -968,6 +991,23 @@ def calculate_score_with_breakdown(data):
             _set_na("Password Policy")
 
     _safe_section("Password Policy", _score_password_policy)
+
+    # --- Windows Environment ---
+    def _score_windows_environment():
+        if "Windows_Environment" in failed_checks:
+            _set_na("Windows Environment")
+            return
+
+        env_data = ensure_dict(WindowsEnvironment().get_windows_environment())
+        verdict = _as_str(env_data.get("verdict", "Unknown")).strip()
+        if verdict == "Default":
+            _set_score("Windows Environment", 0, "Pass", directory, "Default", "Hvy")
+        elif verdict == "Detected":
+            _set_score("Windows Environment", -15, "Fail", directory, "Detected", "Hvy")
+        else:
+            _set_na("Windows Environment")
+
+    _safe_section("Windows Environment", _score_windows_environment)
 
     # --- Remote Security score ---
     ra = None
@@ -1072,6 +1112,26 @@ def calculate_score_with_breakdown(data):
             _set_na("SMBv2 Protocol")
 
     _safe_section("SMBv2 Protocol", _score_smb2)
+
+    # --- Network Shares ---
+    def _score_network_shares():
+        if "Detect_Shared_Folders" in failed_checks:
+            _set_na("Network Shares")
+            return
+
+        shares_status = _as_str(SharedFolders().get_shared_folders_status()).strip()
+        if shares_status == "Exposed":
+            _set_score("Network Shares", -15, "Fail", "Remote Access", "Exposed", "Hvy")
+        elif shares_status == "Hardened":
+            _set_score("Network Shares", 0, "Pass", "Remote Access", "Hardened", "Hvy")
+        elif shares_status == "Default":
+            _set_score("Network Shares", 0, "Pass", "Remote Access", "Default", "Hvy")
+        elif shares_status == "Disabled":
+            _set_score("Network Shares", 0, "Pass", "Remote Access", "Disabled", "Hvy")
+        else:
+            _set_na("Network Shares")
+
+    _safe_section("Network Shares", _score_network_shares)
 
     # --- FTP Service ---
     def _score_ftp():
@@ -1179,9 +1239,9 @@ def calculate_score_with_breakdown(data):
 
         proxy_data = ensure_dict(SuspiciousProxy().check_suspicious_proxy())
         proxy_verdict = proxy_data.get("verdict", proxy_data.get("Verdict", "Unknown"))
-        _score_interception_verdict("Proxy Configuration", proxy_verdict, legit_points=5)
+        _score_interception_verdict("Proxy Configuration", proxy_verdict)
 
-    _safe_section("Proxy Interception", _score_proxy)
+    _safe_section("Proxy Configuration", _score_proxy)
 
     # --- SSL Interception ---
     def _score_ssl():
@@ -1191,7 +1251,7 @@ def calculate_score_with_breakdown(data):
 
         ssl_data = ensure_dict(SSLInspection().check_ssl_inspection(host="www.google.com", port=443))
         ssl_verdict = ssl_data.get("verdict", ssl_data.get("Verdict", "Unknown"))
-        _score_interception_verdict("SSL/TLS Interception", ssl_verdict, legit_points=10)
+        _score_interception_verdict("SSL/TLS Interception", ssl_verdict)
 
     _safe_section("SSL/TLS Interception", _score_ssl)
 
@@ -1208,7 +1268,7 @@ def calculate_score_with_breakdown(data):
         ):
             _set_score("Suspicious Activity", -15, "Fail", "Network Security", "Detected", "Med")
         elif sus_proc == "No suspicious activity detected":
-            _set_score("Suspicious Activity", 5, "Pass", "Network Security", "NoDetect", "Med")
+            _set_score("Suspicious Activity", 0, "Pass", "Network Security", "NoDetect", "Med")
         else:
             _set_na("Suspicious Activity")
 
@@ -1251,20 +1311,8 @@ class OpSecGUI(tk.Tk):
         self.VERSION_URL = _get_safe_config_url("updates", "version_url", _DEFAULT_VERSION_URL)
         self.download_url = self.WEBSITE_URL
 
-        # ✅ Define the target server before calling
-        connecting_server = self.WEBSITE_URL
-        SERVER_CONNECTION = check_transmission_port(connecting_server)
-        if SERVER_CONNECTION["reachable"]:
-            print(
-                f'Connection established with {SERVER_CONNECTION["host"]} (port={SERVER_CONNECTION["port"]})'
-            )
-        else:
-            print(
-                f'Connection failed with {SERVER_CONNECTION["host"]} (port={SERVER_CONNECTION["port"]}): {SERVER_CONNECTION["error"]}'
-            )
-        
         self._idle_log_file = self.start_idle_logging()
-        
+
         self.internet_status = None  # initially unknown
         self.internet_thread = threading.Thread(target=self.check_and_store_internet, daemon=True)
         self.internet_thread.start()
@@ -1272,8 +1320,9 @@ class OpSecGUI(tk.Tk):
         # --- Shared state ---
         self.FQDN = socket.getfqdn()
 
-        self.latest_version = self.fetch_latest_version()
-        self.version_check = _is_newer_version(self.latest_version, self.CURRENT_VERSION)
+        # Initialized optimistically; refreshed asynchronously via _start_startup_network_checks()
+        self.latest_version = self.CURRENT_VERSION
+        self.version_check = False
 
         # --- Load icon safely ---
         try:
@@ -1315,12 +1364,14 @@ class OpSecGUI(tk.Tk):
 
         self.WELCOME_UPDATED = [
             "",
+            "",
             f" {self.APP_NAME} is Up to Date ✔️",
             "",
             "",
         ]
 
         self.WELCOME_OUTDATED = [
+            "",
             "",
             f" {self.APP_NAME} is Outdated ⚠",
             f" Download the Latest Version Here: {self.download_url}",
@@ -1364,7 +1415,6 @@ class OpSecGUI(tk.Tk):
         # --- shared state ---
         self.data_cache = {}
         self.single_node_cache = {}
-        self._current_single_thread = None
         self._current_single_stop = None
         self._current_single_run_id = 0
         self._active_single_key = None
@@ -1405,6 +1455,67 @@ class OpSecGUI(tk.Tk):
         if hostname_item is not None:
             self.after_idle(self.tree.focus_set)
 
+        # Non-blocking startup reachability & version check (0s offline startup delay)
+        self._start_startup_network_checks()
+
+    def _start_startup_network_checks(self):
+        """Run startup website reachability and version check off the UI thread."""
+        target_server = self.WEBSITE_URL
+
+        def _worker():
+            try:
+                server_conn = check_transmission_port(target_server)
+                if server_conn["reachable"]:
+                    print(
+                        f'Connection established with {server_conn["host"]} (port={server_conn["port"]})'
+                    )
+                else:
+                    print(
+                        f'Connection failed with {server_conn["host"]} (port={server_conn["port"]}): {server_conn["error"]}'
+                    )
+            except Exception:
+                pass
+
+            try:
+                ok, latest_ver, dl_url, _ = self._fetch_latest_version_detail()
+            except Exception:
+                return
+
+            if not ok:
+                return
+
+            def _apply_on_ui():
+                try:
+                    if not self.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                self.latest_version = latest_ver
+                self.download_url = dl_url
+                self.version_check = _is_newer_version(latest_ver, self.CURRENT_VERSION)
+                self.WELCOME_OUTDATED = [
+                    "",
+                    f" {self.APP_NAME} is Outdated ⚠",
+                    f" Download the Latest Version Here: {self.download_url}",
+                    "",
+                    "",
+                ]
+                # Refresh welcome banner only if an update was found, welcome view is still shown,
+                # and no full audit is actively displaying inline progress.
+                if self.version_check and not getattr(secuditor_modules, "run_all_clicked", False):
+                    try:
+                        if bool(self.report_output.tag_ranges("host_pulse")):
+                            self._render_welcome_banner(include_live_pulse=True)
+                    except Exception:
+                        pass
+
+            try:
+                self.after(0, _apply_on_ui)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="Startup-NetCheck").start()
+
     def _palette(self):
         return THEMES[getattr(self, "_theme_mode", "light")]
     
@@ -1414,16 +1525,22 @@ class OpSecGUI(tk.Tk):
     def show_download_speed(self):
         self.speedtest.show_download_speed()
 
-    _ALLOWED_STANDALONE_TOOLS = ("trafficflow", "lanscanner", "wifiaudit", "filecheck")
+    _ALLOWED_STANDALONE_TOOLS = ("trafficflow", "ping", "lanscanner", "wifiaudit", "filecheck")
 
     @staticmethod
-    def _find_visible_hwnds_for_pid(pid):
+    def _get_private_user32():
+        """Return a private System32-pinned user32 WinDLL without mutating global ctypes.windll."""
+        sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        return ctypes.WinDLL(os.path.join(sys32, "user32.dll"))
+
+    @classmethod
+    def _find_visible_hwnds_for_pid(cls, pid):
         """Return visible top-level Win32 HWNDs belonging to a given PID."""
         hwnds = []
         if sys.platform != "win32" or not pid:
             return hwnds
         try:
-            user32 = ctypes.windll.user32
+            user32 = cls._get_private_user32()
             WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
             user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
             user32.EnumWindows.restype = wintypes.BOOL
@@ -1458,7 +1575,7 @@ class OpSecGUI(tk.Tk):
         if not hwnds:
             return False
         try:
-            user32 = ctypes.windll.user32
+            user32 = cls._get_private_user32()
             user32.IsIconic.argtypes = [wintypes.HWND]
             user32.IsIconic.restype = wintypes.BOOL
             user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -1483,7 +1600,7 @@ class OpSecGUI(tk.Tk):
             hwnds = cls._find_visible_hwnds_for_pid(proc.pid)
             if not hwnds:
                 return
-            user32 = ctypes.windll.user32
+            user32 = cls._get_private_user32()
             user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
             user32.PostMessageW.restype = wintypes.BOOL
             WM_CLOSE = 0x0010
@@ -1498,9 +1615,17 @@ class OpSecGUI(tk.Tk):
             return
 
         existing = self._tool_procs.get(tool_name)
-        if existing is not None and existing.poll() is None:
-            self._focus_process_window(existing.pid)
-            return
+        if existing is not None:
+            if existing.poll() is None:
+                self._focus_process_window(existing.pid)
+                return
+            # Close exited child's stdin pipe handle before replacing
+            try:
+                if existing.stdin is not None and not existing.stdin.closed:
+                    existing.stdin.close()
+            except Exception:
+                pass
+            self._tool_procs.pop(tool_name, None)
 
         try:
             self.update_idletasks()
@@ -1594,6 +1719,10 @@ class OpSecGUI(tk.Tk):
         print("Traffic Flow function clicked")
         self._launch_tool_process("trafficflow")
 
+    def show_ping_run(self):
+        print("Ping function clicked")
+        self._launch_tool_process("ping")
+
     def show_filecheck_run(self):
         print("Filescan function clicked")
         self._launch_tool_process("filecheck")
@@ -1605,7 +1734,7 @@ class OpSecGUI(tk.Tk):
             headers = {"User-Agent": secuditor_loader.get_client_user_agent()}
             with requests.Session() as session:
                 session.mount("https://", _HybridSSLAdapter())
-                response = session.get(url, headers=headers, timeout=5)
+                response = session.get(url, headers=headers, timeout=2)
                 response.raise_for_status()
                 data = response.json()
             if not isinstance(data, dict):
@@ -1643,12 +1772,6 @@ class OpSecGUI(tk.Tk):
                 f"⚠️ Could not fetch latest available version: {e}"
             )
             return False, self.CURRENT_VERSION, self.download_url, "network_error"
-
-    def fetch_latest_version(self):
-        ok, latest_version, dl_url, _ = self._fetch_latest_version_detail()
-        if ok:
-            self.download_url = dl_url
-        return latest_version
 
     def _set_toolbar_locked(self, locked: bool):
         """Soft-lock toolbar buttons using dimmed RGBA icons (avoids Tk's bright gray stipple box)."""
@@ -1702,6 +1825,12 @@ class OpSecGUI(tk.Tk):
         self._tree_ctrlclick_id = self.tree.bind("<Control-Button-1>", lambda e: "break")
         self._tree_up_id = self.tree.bind("<Up>", lambda e: "break")
         self._tree_down_id = self.tree.bind("<Down>", lambda e: "break")
+
+        # Clear blue selection highlight & focus from the left tree while audit runs
+        sel = self.tree.selection()
+        if sel:
+            self.tree.selection_remove(*sel)
+        self.tree.focus("")
 
         # Gray out tree items to indicate locked state and collapse all
         p = self._palette()
@@ -1771,18 +1900,25 @@ class OpSecGUI(tk.Tk):
         for iid in self.tree.get_children():
             self.tree.item(iid, tags=())
 
-        # --- Unblock Report and Console/Logs areas ---
-        self.report_output.config(state="normal")
+        # --- Unblock Report and Console/Logs areas (keep read-only state="disabled") ---
+        self.report_output.config(state="disabled")
         if hasattr(self, "_report_leftclick_id"):
             self.report_output.unbind("<Button-1>", self._report_leftclick_id)
             del self._report_leftclick_id
         if hasattr(self, "_report_rightclick_id"):
             self.report_output.unbind("<Button-3>", self._report_rightclick_id)
             del self._report_rightclick_id
-        self.report_output.bind("<Button-3>", lambda e: self.report_menu.tk_popup(e.x_root, e.y_root))
-        self.report_output.bind("<Control-Button-1>", lambda e: self.report_menu.tk_popup(e.x_root, e.y_root))
 
-        self.console_output.config(state="normal")
+        def _popup_report_menu(e):
+            try:
+                self.report_menu.tk_popup(e.x_root, e.y_root)
+            finally:
+                self.report_menu.grab_release()
+
+        self.report_output.bind("<Button-3>", _popup_report_menu)
+        self.report_output.bind("<Control-Button-1>", _popup_report_menu)
+
+        self.console_output.config(state="disabled")
         if hasattr(self, "_console_leftclick_id"):
             self.console_output.unbind("<Button-1>", self._console_leftclick_id)
             del self._console_leftclick_id
@@ -2083,11 +2219,10 @@ class OpSecGUI(tk.Tk):
                     "",
                     "",
                 ]
-                # Refresh welcome banner live if the hostname/welcome node is currently displayed
+                # Refresh welcome banner live only if the welcome banner is currently displayed
                 try:
-                    sel = self.tree.selection()
-                    if sel and self.tree.item(sel[0], "text") == self.hostname:
-                        self._render_welcome_report()
+                    if bool(self.report_output.tag_ranges("host_pulse")):
+                        self._render_welcome_banner(include_live_pulse=True)
                 except Exception:
                     pass
 
@@ -2157,14 +2292,21 @@ class OpSecGUI(tk.Tk):
         self.wait_window(update_win)
 
     def _close_realtime_log(self):
-        log_file = getattr(self, "_realtime_log_file", None)
-        if log_file:
-            try:
-                log_file.flush()
-                log_file.close()
-            except Exception:
-                pass
-            self._realtime_log_file = None
+        lock = getattr(self, "_log_lock", None)
+        def _do_close():
+            log_file = getattr(self, "_realtime_log_file", None)
+            if log_file:
+                try:
+                    log_file.flush()
+                    log_file.close()
+                except Exception:
+                    pass
+                self._realtime_log_file = None
+        if lock is not None:
+            with lock:
+                _do_close()
+        else:
+            _do_close()
 
     def destroy(self):
         self._stop_host_pulse()
@@ -2223,11 +2365,12 @@ class OpSecGUI(tk.Tk):
         # Save references
         self._idle_log_file = log_buffer
         self._realtime_log_file = log_file
-        self._realtime_log_path = log_path
 
         # Save original streams
         orig_stdout = sys.stdout
         orig_stderr = sys.stderr
+        log_lock = threading.Lock()
+        self._log_lock = log_lock
 
         class TeeStream:
             def __init__(self, *streams):
@@ -2235,28 +2378,49 @@ class OpSecGUI(tk.Tk):
                 self.buffer = ""
 
             def write(self, data):
-                self.buffer += data
+                if not data:
+                    return 0
+                with log_lock:
+                    self.buffer += data
 
-                while "\n" in self.buffer:
-                    line, self.buffer = self.buffer.split("\n", 1)
+                    while "\n" in self.buffer:
+                        line, self.buffer = self.buffer.split("\n", 1)
 
-                    if line.strip():
-                        ts = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
-                        line = f"{ts} {line}"
+                        if line.strip():
+                            ts = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
+                            line = f"{ts} {line}"
 
+                        for s in self.streams:
+                            if getattr(s, "closed", False):
+                                continue
+                            try:
+                                s.write(line + "\n")
+                                s.flush()
+                            except Exception:
+                                pass
+                return len(data)
+
+            def flush(self):
+                with log_lock:
+                    if self.buffer:
+                        line, self.buffer = self.buffer, ""
+                        if line.strip():
+                            ts = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
+                            line = f"{ts} {line}"
+                        for s in self.streams:
+                            if getattr(s, "closed", False):
+                                continue
+                            try:
+                                s.write(line)
+                            except Exception:
+                                pass
                     for s in self.streams:
+                        if getattr(s, "closed", False):
+                            continue
                         try:
-                            s.write(line + "\n")
                             s.flush()
                         except Exception:
                             pass
-
-            def flush(self):
-                for s in self.streams:
-                    try:
-                        s.flush()
-                    except Exception:
-                        pass
 
         # Redirect stdout/stderr to both terminal and memory (and disk if writable)
         streams_out = [orig_stdout, log_buffer] + ([log_file] if log_file else [])
@@ -2268,7 +2432,8 @@ class OpSecGUI(tk.Tk):
         def log_exceptions(exc_type, exc_value, exc_traceback):
             sys.__excepthook__(exc_type, exc_value, exc_traceback)
             if log_buffer:
-                traceback.print_exception(exc_type, exc_value, exc_traceback, file=log_buffer)
+                with log_lock:
+                    traceback.print_exception(exc_type, exc_value, exc_traceback, file=log_buffer)
 
         sys.excepthook = log_exceptions
         
@@ -2295,22 +2460,28 @@ class OpSecGUI(tk.Tk):
 
             # Logging
             if getattr(self, "_wrap_console_enabled", False):
+                lock = getattr(self, "_log_lock", None)
+                if lock is not None:
+                    lock.acquire()
+                try:
+                    # Memory buffer
+                    if hasattr(self, "_idle_log_file") and self._idle_log_file:
+                        try:
+                            self._idle_log_file.write(text)
+                            self._idle_log_file.flush()
+                        except Exception:
+                            pass
 
-                # Memory buffer
-                if hasattr(self, "_idle_log_file") and self._idle_log_file:
-                    try:
-                        self._idle_log_file.write(text)
-                        self._idle_log_file.flush()
-                    except Exception:
-                        pass
-
-                # Real-time disk log
-                if hasattr(self, "_realtime_log_file") and self._realtime_log_file:
-                    try:
-                        self._realtime_log_file.write(text)
-                        self._realtime_log_file.flush()
-                    except Exception:
-                        pass
+                    # Real-time disk log
+                    if hasattr(self, "_realtime_log_file") and self._realtime_log_file:
+                        try:
+                            self._realtime_log_file.write(text)
+                            self._realtime_log_file.flush()
+                        except Exception:
+                            pass
+                finally:
+                    if lock is not None:
+                        lock.release()
 
         console.insert = types.MethodType(new_insert, console)
         
@@ -2332,7 +2503,12 @@ class OpSecGUI(tk.Tk):
                 )
                 return
 
-            log_content = self._idle_log_file.getvalue()
+            lock = getattr(self, "_log_lock", None)
+            if lock is not None:
+                with lock:
+                    log_content = self._idle_log_file.getvalue()
+            else:
+                log_content = self._idle_log_file.getvalue()
 
             if not log_content.strip():
                 messagebox.showinfo(
@@ -2381,6 +2557,7 @@ class OpSecGUI(tk.Tk):
             "network": "network_icon.png",
             "lan": "lan_icon.png",
             "wifi": "wifi_icon.png",
+            "ping": "ping_icon.png",
             "filecheck": "filecheck_icon.png",
             "run": "run_icon.png",
             "txt": "txt_icon.png",
@@ -2404,18 +2581,6 @@ class OpSecGUI(tk.Tk):
             )
 
         icons = self._toolbar_icons_by_mode[self._theme_mode]
-        self.speed_icon    = icons["speed"]
-        self.network_icon  = icons["network"]
-        self.lan_icon      = icons["lan"]
-        self.wifi_icon     = icons["wifi"]
-        self.filecheck_icon = icons["filecheck"]
-        self.run_icon      = icons["run"]
-        self.txt_icon      = icons["txt"]
-        self.traf_icon     = icons["traf"]
-        self.home_icon     = icons["home"]
-        self.about_icon    = icons["about"]
-        self.menu_icon     = icons["menu"]
-        self.toggle_icon   = icons["toggle"]
 
         self._toolbar_locked = False
         self._toolbar_item_frames = []
@@ -2461,13 +2626,16 @@ class OpSecGUI(tk.Tk):
             return btn, lbl
 
         # --- Right-aligned utility & audit buttons ---
+        # Packed right-to-left -> renders left-to-right as:
+        # Audit | Filescan | Traffic | Ping | Wi-Fi | LAN | NAT | Speed
         self.upt_btn, _       = _make_tb_button("right", "speed",     "Speed",    self.show_download_speed, padx=0)
         self.network_btn, _   = _make_tb_button("right", "network",   "NAT",      self.show_network_status, padx=0)
         self.lan_btn, _       = _make_tb_button("right", "lan",       "LAN",      self.show_lanscan_run,    padx=0)
-        self.wifi_btn, _      = _make_tb_button("right", "wifi",      "Wi-Fi",    self.show_wifi_audit_run, padx=3)
-        self.traf_btn, _      = _make_tb_button("right", "traf",      "Traffic",  self.show_traflow_run,    padx=3)
-        self.filecheck_btn, _ = _make_tb_button("right", "filecheck", "Filescan", self.show_filecheck_run,  padx=3)
-        self.run_btn, _       = _make_tb_button("right", "run",       "Audit",    self.ask_run_full_audit,  padx=3)
+        self.wifi_btn, _      = _make_tb_button("right", "wifi",      "Wi-Fi",    self.show_wifi_audit_run, padx=2)
+        self.ping_btn, _      = _make_tb_button("right", "ping",      "Ping",     self.show_ping_run,       padx=2)
+        self.traf_btn, _      = _make_tb_button("right", "traf",      "Traffic",  self.show_traflow_run,    padx=2)
+        self.filecheck_btn, _ = _make_tb_button("right", "filecheck", "Filescan", self.show_filecheck_run,  padx=2)
+        self.run_btn, _       = _make_tb_button("right", "run",       "Audit",    self.ask_run_full_audit,  padx=2)
 
         # --- Left-aligned buttons: Menu, Home, About, Export, Theme Toggle ---
         self.menu_button, _ = _make_tb_button("left", "menu",  "Menu",   padx=0, is_menubutton=True)
@@ -2488,6 +2656,7 @@ class OpSecGUI(tk.Tk):
         menu.add_command(label="Security Audit", command=self.ask_run_full_audit)
         menu.add_command(label="Filescan", command=self.show_filecheck_run)
         menu.add_command(label="Traffic Flow", command=self.show_traflow_run)
+        menu.add_command(label="Ping", command=self.show_ping_run)
         menu.add_command(label="Wi-Fi Audit", command=self.show_wifi_audit_run)
         menu.add_command(label="LAN Discovery", command=self.show_lanscan_run)
         menu.add_separator()
@@ -2502,10 +2671,6 @@ class OpSecGUI(tk.Tk):
         menu.add_command(label="Exit", command=self.show_exit_program)
         self.menu_button.config(menu=menu)
         self.menu_popup = menu
-
-        # --- Score Frame (hidden initially) ---
-        self.score_frame = tk.Frame(bar, bg=p["bg_chrome"])
-        self.after(0, self.update_score_label)
 
         # Subtle bottom toolbar divider
         self._toolbar_divider = tk.Frame(self, height=1, bg=p["border"])
@@ -2555,7 +2720,7 @@ class OpSecGUI(tk.Tk):
             return
         self.report_output.tag_config("search_match", background=p["search_match_bg"], foreground=p["search_match_fg"])
         self.report_output.tag_config("search_current", background=p["search_curr_bg"], foreground=p["search_curr_fg"])
-        for tag_name in ("jump_gateway", "jump_suspicious", "jump_proxy", "jump_ssl", "jump_domain", "jump_password"):
+        for tag_name in ("jump_gateway", "jump_credential", "jump_suspicious", "jump_proxy", "jump_ssl", "jump_domain", "jump_password", "jump_shares", "jump_win_env"):
             self.report_output.tag_config(tag_name, foreground=p["fg_jump"], underline=True)
         self.report_output.tag_config("bold", font=("Consolas", 10, "bold"), foreground=p["fg_primary"])
         self.report_output.tag_config("pass_green", foreground=p["fg_pass"], font=("Consolas", 10, "bold"))
@@ -2588,42 +2753,13 @@ class OpSecGUI(tk.Tk):
         self.configure(bg=p["bg_chrome"])
         _apply_dark_titlebar(self, dark=is_dark)
 
-        # Toolbar icons, frames, buttons, labels, divider
-        icons = self._toolbar_icons_by_mode[self._theme_mode]
-        self.speed_icon   = icons["speed"]
-        self.network_icon = icons["network"]
-        self.lan_icon       = icons["lan"]
-        self.wifi_icon      = icons["wifi"]
-        self.filecheck_icon = icons["filecheck"]
-        self.run_icon       = icons["run"]
-        self.txt_icon     = icons["txt"]
-        self.traf_icon    = icons["traf"]
-        self.home_icon    = icons["home"]
-        self.about_icon   = icons["about"]
-        self.menu_icon    = icons["menu"]
-        self.toggle_icon  = icons["toggle"]
-
+        # Toolbar frames, buttons, labels, divider
         self._toolbar_frame.configure(bg=p["bg_chrome"])
         self._toolbar_divider.configure(bg=p["border"])
         for frame in self._toolbar_item_frames:
             frame.configure(bg=p["bg_chrome"])
         self._set_toolbar_locked(getattr(self, "_toolbar_locked", False))
         self.theme_label.configure(text="Light" if is_dark else "Dark")
-
-        # Score frame & any active labels inside it
-        if hasattr(self, "score_frame") and self.score_frame.winfo_exists():
-            self.score_frame.configure(bg=p["bg_chrome"])
-            for w in self.score_frame.winfo_children():
-                try:
-                    w.configure(bg=p["bg_chrome"])
-                    if isinstance(w, tk.Label):
-                        w.configure(fg=p["fg_primary"])
-                    for sub in w.winfo_children():
-                        sub.configure(bg=p["bg_chrome"])
-                        if isinstance(sub, tk.Label):
-                            sub.configure(fg=p["fg_primary"])
-                except tk.TclError:
-                    pass
 
         # Menus
         for m in (
@@ -2739,44 +2875,6 @@ class OpSecGUI(tk.Tk):
 
         # Propagate live theme change to any open TrafficFlow / LanScanner windows
         self._notify_tool_procs_theme(self._theme_mode)
-
-    # --- Update score label in toolbar ---
-    def update_score_label(self):
-        score = self.data_cache.get("security_score", None)
-        verdict = self.data_cache.get("score_verdict", None)
-        hostname = getattr(self, "hostname", "Unknown Host")
-
-        if score is not None and verdict is not None:
-            p = self._palette()
-
-            # clear previous labels
-            for widget in self.score_frame.winfo_children():
-                widget.destroy()
-
-            # Inner frame to hold the labels and center them
-            inner_frame = tk.Frame(self.score_frame, bg=p["bg_chrome"])
-            inner_frame.pack(expand=True, anchor="center")
-
-            # Labels
-            tk.Label(
-                inner_frame,
-                text="",
-                bg=p["bg_chrome"],
-                fg=p["fg_primary"],
-                font=("Segoe UI", 14, "bold")
-            ).pack(side="left")
-            
-            tk.Label(
-                inner_frame,
-                text=f"",
-                bg=p["bg_chrome"],
-                fg=p["fg_primary"],
-                font=("Segoe UI", 14, "bold")
-            ).pack(side="left")
-
-            # Pack the main frame if not yet mapped
-            if not self.score_frame.winfo_ismapped():
-                self.score_frame.pack(side="top", fill="x", pady=2)
 
     # --- Status bar ---
     def _build_status_bar(self):
@@ -2913,7 +3011,7 @@ class OpSecGUI(tk.Tk):
         self.report_output.tag_config("search_match", background=p["search_match_bg"], foreground=p["search_match_fg"])
         self.report_output.tag_config("search_current", background=p["search_curr_bg"], foreground=p["search_curr_fg"])
         self.report_output.config(state="disabled")  # Make read-only
-        right_paned.add(report_frame, minsize=535)
+        right_paned.add(report_frame, minsize=550)
 
         self.report_search_var.trace_add("write", lambda *_: self._refresh_report_search(scroll=True))
         self.report_search_entry.bind("<Return>", self._report_search_next)
@@ -2925,11 +3023,14 @@ class OpSecGUI(tk.Tk):
         # --- Clickable report links ---
         jump_links = [
             ("jump_gateway", "Gateway_Discovery"),
+            ("jump_credential", "Credential_Integrity"),
             ("jump_suspicious", "Scan_Suspicious_Activity"),
             ("jump_proxy", "Proxy_Configuration"),
             ("jump_ssl", "SSL/TLS_Interception"),
             ("jump_domain", "Domain_Settings"),
             ("jump_password", "Password_Policy"),
+            ("jump_shares", "Detect_Shared_Folders"),
+            ("jump_win_env", "Windows_Environment"),
         ]
         for tag_name, target_key in jump_links:
             self.report_output.tag_config(tag_name, foreground=p["fg_jump"], underline=True)
@@ -3312,6 +3413,7 @@ class OpSecGUI(tk.Tk):
             ("Windows_Events", "Windows Events", 'events', lambda: WindowsEvents().get_system_events()),
             ("Proxy_Configuration", "Proxy Configuration", 'security', lambda: SuspiciousProxy().show_suspicious_proxy()),
             ("SSL/TLS_Interception", "SSL/TLS Interception", 'security', lambda: SSLInspection().show_ssl_inspection()),
+            ("Windows_Environment", "Windows Environment", 'security', lambda: WindowsEnvironment().show_windows_environment()),
             ("Scan_Sensitive_Paths", "Scan Sensitive Paths", 'detection', lambda: SensitivePaths().show_sensitive_paths()),
             ("Scan_Suspicious_Activity", "Scan Suspicious Activity", 'detection', lambda: SuspiciousProcesses().show_suspicious_processes()),
             ("Scan_Web_Browsers", "Scan Web Browsers", 'detection', lambda: WebBrowserScanner().show_web_browsers()),
@@ -3536,11 +3638,16 @@ class OpSecGUI(tk.Tk):
 
         selected_item = self.tree.selection()
         selected_key = self.tree_items.get(selected_item[0]) if selected_item else None
+        active_single_key = getattr(self, "_active_single_key", None)
+
+        # Ignore redundant single-click on the currently running node so in-progress output stays intact
+        if active_single_key is not None and selected_key == active_single_key:
+            return
 
         # Stop any active single check immediately when navigating away from its node
-        if getattr(self, "_active_single_key", None) is not None and selected_key != self._active_single_key:
+        if active_single_key is not None and selected_key != active_single_key:
             self.stop_current_run()
-        elif not selected_item and getattr(self, "_active_single_key", None) is not None:
+        elif not selected_item and active_single_key is not None:
             self.stop_current_run()
 
         self._stop_host_pulse()
@@ -3598,17 +3705,22 @@ class OpSecGUI(tk.Tk):
                 # Clickable jump links for summary rows
                 clickable_checks = {
                     "Network Gateway": "jump_gateway",
+                    "Credential Security": "jump_credential",
                     "Domain Settings": "jump_domain",
                     "Password Policy": "jump_password",
+                    "Windows Environment": "jump_win_env",
+                    "Network Shares": "jump_shares",
                     "NTLM Configuration": "jump_domain",
                     "Proxy Configuration": "jump_proxy",
                     "SSL/TLS Interception": "jump_ssl",
                     "Suspicious Activity": "jump_suspicious",
                 }
 
-                # Loop over each line in the report
-                for i, line in enumerate(final_text.splitlines(), start=1):
-                    self.report_output.insert(f"{i}.0", line + "\n")
+                # Loop over each line in the report (omit trailing newline on last line)
+                summary_lines = final_text.splitlines()
+                last_line_no = len(summary_lines)
+                for i, line in enumerate(summary_lines, start=1):
+                    self.report_output.insert(f"{i}.0", line + ("\n" if i < last_line_no else ""))
                     stripped_line = line.strip()
 
                     # Bold executive summary & table headers
@@ -4181,10 +4293,66 @@ class OpSecGUI(tk.Tk):
         # Show formatted result
         title = next((t for k, t, _, _ in self.checks if k == key), key)
         self.report_output.insert(tk.END, self.format_single_check(title, result))
+        self._apply_node_detection_highlights(key)
         self.report_output.see("1.0")
 
         self.console_output.insert(tk.END, f"Cached {source} for {title}\n")
         self.console_output.see(tk.END)
+
+    def _apply_node_detection_highlights(self, key):
+        """Highlight targeted alert markers/tokens in bold red (theme-aware) per node view."""
+        bracket_marker_nodes = {
+            "Endpoint_Security_Settings",
+            "Remote_Access_Settings",
+            "Domain_Settings",
+            "Windows_Environment",
+            "Credential_Integrity",
+            "OS_Version_Status",
+            "Password_Policy",
+            "Network_Settings",
+            "Proxy_Configuration",
+            "SSL/TLS_Interception",
+        }
+        if key not in bracket_marker_nodes and key not in ("Detect_Shared_Folders", "Gateway_Discovery"):
+            return
+        try:
+            if not self.report_output.winfo_exists():
+                return
+            p = self._palette()
+            self.report_output.tag_config("fail_red", foreground=p["fg_fail"], font=("Consolas", 10, "bold"))
+            content = self.report_output.get("1.0", "end-1c")
+            for line_no, line in enumerate(content.split("\n"), start=1):
+                if key in bracket_marker_nodes:
+                    start = 0
+                    while True:
+                        idx = line.find("[!]", start)
+                        if idx == -1:
+                            break
+                        self.report_output.tag_add("fail_red", f"{line_no}.{idx}", f"{line_no}.{idx + 3}")
+                        start = idx + 3
+                elif key == "Detect_Shared_Folders":
+                    for m_warn in re.finditer(r"⚠️?", line):
+                        self.report_output.tag_add("fail_red", f"{line_no}.{m_warn.start()}", f"{line_no}.{m_warn.end()}")
+                elif key == "Gateway_Discovery":
+                    if line.lstrip().startswith("Management Ports:"):
+                        colon_idx = line.find(":")
+                        if colon_idx != -1:
+                            val_start = colon_idx + 1
+                            val_part = line[val_start:]
+                            pos = 0
+                            for entry in val_part.split(","):
+                                e_start = val_part.find(entry, pos)
+                                stripped = entry.strip()
+                                if stripped and "exposed" in stripped.lower():
+                                    lead = len(entry) - len(entry.lstrip())
+                                    abs_s = val_start + e_start + lead
+                                    abs_e = abs_s + len(stripped)
+                                    self.report_output.tag_add("fail_red", f"{line_no}.{abs_s}", f"{line_no}.{abs_e}")
+                                pos = e_start + len(entry) + 1
+            self.report_output.tag_raise("fail_red")
+            self.report_output.tag_raise(tk.SEL)
+        except tk.TclError:
+            pass
 
     # --- Run single check and store in single-node cache ---
     def run_single_check(self, key):
@@ -4306,6 +4474,7 @@ class OpSecGUI(tk.Tk):
                     self.report_output.config(state="normal")
                     self.report_output.delete('1.0', tk.END)
                     self.report_output.insert(tk.END, self.format_single_check(title, result))
+                    self._apply_node_detection_highlights(key)
                     self.report_output.config(state="disabled")
                     self._refresh_report_search(scroll=False)
                     self.after(0, self.scroll_to_top)
@@ -4329,7 +4498,6 @@ class OpSecGUI(tk.Tk):
             args=(stop_event, run_id),
             daemon=True
         )
-        self._current_single_thread = worker_thread
         worker_thread.start()
 
         def check_timeout():
@@ -4353,8 +4521,8 @@ class OpSecGUI(tk.Tk):
             'System_Settings': {},
             'Network_Settings': {},
             'Detect_Shared_Folders': [],
-            'Remote_Access_Settings': {}, 
-            'Hardware_Components:': [],
+            'Remote_Access_Settings': {},
+            'Hardware_Components': [],
             'Installed_Applications': [],
             'Scan_Sensitive_Paths': [],
             'Domain_Settings': {},
@@ -4367,8 +4535,9 @@ class OpSecGUI(tk.Tk):
             'Gateway_Discovery': {},
             'Scan_Suspicious_Activity': [],
             'Scan_Web_Browsers': [],
-            'Proxy_Interception': {},
+            'Proxy_Configuration': {},
             'SSL/TLS_Interception': [],
+            'Windows_Environment': {},
         }
 
         data = defaults.copy()
@@ -4404,11 +4573,8 @@ class OpSecGUI(tk.Tk):
         self.set_busy_cursor()
         self.lock_main_widgets()
         self._set_audit_progress(0)
-                
-        stop_event = threading.Event()
-        
+
         hostname = self.get_hostname_gui()
-        date_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         
         # --- Main console/log area ---
         console = self.console_output
@@ -4437,7 +4603,6 @@ class OpSecGUI(tk.Tk):
                 pass
         
         def on_audit_stop():
-            stop_event.set()
             try:
                 if not self.winfo_exists():
                     return
@@ -4445,12 +4610,15 @@ class OpSecGUI(tk.Tk):
                 self.unlock_main_widgets()
                 self._set_audit_progress(None)
 
-                # restore Treeview selection
+                # Restore Treeview blue selection highlight to the hostname root node
+                root_children = self.tree.get_children('')
                 hostname_node = None
-                for item in self.tree.get_children(''):
+                for item in root_children:
                     if self.tree.item(item, "text") == getattr(self, "hostname", "Unknown Host"):
                         hostname_node = item
                         break
+                if hostname_node is None and root_children:
+                    hostname_node = root_children[0]
                 if hostname_node:
                     self.tree.selection_set(hostname_node)
                     self.tree.focus(hostname_node)
@@ -4485,18 +4653,10 @@ class OpSecGUI(tk.Tk):
                 _clear_all_audit_caches()
                 failed_checks = set()
                 total = len(self.checks)
-                skip_modules = {}
 
                 audit_completed = False
 
-                for i, (key, title, cat, func) in enumerate(self.checks, start=1):
-                    if stop_event.is_set():
-                        _safe_append_console("[Audit stopped before completion]\n")
-                        break
-
-                    if key in skip_modules:
-                        _safe_append_console(f"[Skipped {title}]\n")
-                        continue
+                for i, (key, title, _cat, func) in enumerate(self.checks, start=1):
 
                     # --- Start module log & dots animation on main thread ---
                     dots_state = {"running": True, "count": 0}
@@ -4588,7 +4748,6 @@ class OpSecGUI(tk.Tk):
                 # --- Assemble final report ---
                 if audit_completed:
                     self.reset_run_all_flag()
-                    self.stop_wrap_console_logging()
                     calc_container = {"data": None, "error": None}
 
                     def run_calculation():
@@ -4656,10 +4815,8 @@ class OpSecGUI(tk.Tk):
                         })
 
                     report_ts = datetime.now().replace(microsecond=0)
-                    verdict = self._score_rating_label(score)
                     formatted_summary = self._build_summary_report(
                         score_rows,
-                        score=score,
                         hostname=getattr(self, "hostname", hostname),
                         timestamp=report_ts,
                         include_banner=True,
@@ -4668,23 +4825,18 @@ class OpSecGUI(tk.Tk):
                     self.data_cache["score_rows"] = score_rows
                     self.data_cache["last_report"] = formatted_summary
                     self.data_cache["security_score"] = score
-                    self.data_cache["score_verdict"] = verdict
                     self.data_cache["report_timestamp"] = report_ts
 
-                    try:
-                        self.after(0, self.update_score_label)
-                    except (tk.TclError, RuntimeError):
-                        pass
                     print("Security Audit Run completed")
             finally:
                 self.reset_run_all_flag()
                 _clear_all_audit_caches()
-                self.stop_wrap_console_logging()
                 try:
+                    self.after(0, self.stop_wrap_console_logging)
                     self.after(0, on_audit_stop)
                     self.after(0, lambda: expand_all(self.tree))
                 except (tk.TclError, RuntimeError):
-                    pass
+                    self.stop_wrap_console_logging()
         
         threading.Thread(target=worker, daemon=True).start()
 
@@ -4775,51 +4927,41 @@ class OpSecGUI(tk.Tk):
             return s
         return s[: max(1, width - 3)].rstrip() + "..."
 
-    @staticmethod
-    def _score_rating_label(score):
-        if score >= 90:
-            return "Strong"
-        if score >= 70:
-            return "Good"
-        if score >= 50:
-            return "Moderate"
-        if score >= 30:
-            return "Weak"
-        return "Critical"
-
     _SUMMARY_MITRE_MAP = {
-        "Endpoint Protection": "T1562.001 (Impair Defenses)",
-        "Host-based Firewall": "T1562.004 (Disable Firewall)",
+        "Endpoint Protection": "T1562.001 (Disable or Modify Tools)",
+        "Host-based Firewall": "T1562.004 (Windows Host Firewall)",
         "Network Gateway": "T1046 (Network Service Discovery)",
-        "Auto Screen Lock": "T1078.003 (Local Access)",
+        "Auto Screen Lock": "–",
         "Elevation Prompt": "T1548.002 (Bypass UAC)",
         "Memory Integrity": "T1014 (Kernel / Rootkit)",
         "Boot Security Layer": "T1542.003 (Bootkit)",
-        "System Restore": "T1490 (Inhibit Recovery)",
+        "System Restore": "T1490 (Inhibit System Recovery)",
         "Disk Encryption": "T1005 (Offline Data Access)",
-        "LAPS Protection": "T1078.003 (Local Admin)",
-        "Credential Guard": "T1003.001 (LSASS Dumping)",
+        "LAPS Protection": "T1078.003 (Local Accounts)",
+        "Credential Security": "T1003.001 (Credential Dumping)",
         "Domain Settings": "–",
         "Password Policy": "T1110 (Brute Force)",
-        "Bluetooth Component": "T1011.001 (Bluetooth)",
-        "PowerShell Remoting": "T1059.001 (PowerShell)",
-        "RPC Print Spooler": "T1210 (Print Spooler RPC)",
-        "SMBv1 Protocol": "T1210 (SMB Exploit)",
-        "SMBv2 Protocol": "T1021.002 (SMB Shares)",
+        "Windows Environment": "T1574.007 (PATH Interception)",
+        "Bluetooth Component": "T1011.001 (Exfiltration Over Bluetooth)",
+        "PowerShell Remoting": "T1059.001 (Scripting Interpreter)",
+        "RPC Print Spooler": "T1210 (Exploitation of Remote Services)",
+        "SMBv1 Protocol": "T1210 (Exploitation of Remote Services)",
+        "SMBv2 Protocol": "T1021.002 (SMB/Windows Admin Shares)",
+        "Network Shares": "T1135 (Network Share Discovery)",
         "FTP Service": "T1071.002 (File Transfer Protocol)",
         "DCOM Service": "T1021.003 (DCOM Remote)",
-        "WinRM Service": "T1021.006 (WinRM Remote)",
-        "Remote Desktop": "T1021.001 (RDP Remote)",
-        "NTLM Configuration": "T1557.001 (NTLM Relay)",
-        "Proxy Configuration": "T1090 (Traffic Proxy)",
-        "SSL/TLS Interception": "T1557 (AiTM / TLS MITM)",
-        "Suspicious Activity": "T1055 (Process Anomaly)",
+        "WinRM Service": "T1021.006 (Windows Remote Management)",
+        "Remote Desktop": "T1021.001 (Remote Desktop Protocol)",
+        "NTLM Configuration": "T1557.001 (NTLM Poisoning)",
+        "Proxy Configuration": "T1090 (Proxy)",
+        "SSL/TLS Interception": "T1557 (Adversary-in-the-Middle)",
+        "Suspicious Activity": "T1055 (Process Injection)",
     }
 
     @classmethod
-    def _build_summary_report(cls, rows, score, hostname, timestamp, include_banner=True):
+    def _build_summary_report(cls, rows, hostname, timestamp, include_banner=True):
         """Render the structured summary report (5 columns with MITRE ATT&CK on Fail)."""
-        w_elem, w_stat, w_ref, w_res, w_mitre = 21, 9, 22, 6, 35
+        w_elem, w_stat, w_ref, w_res, w_mitre = 24, 9, 20, 6, 34
         total_w = w_elem + 2 + w_stat + 2 + w_ref + 2 + w_res + 2 + w_mitre  # 101 chars
         sep = " " + ("–" * total_w)
 
@@ -4827,7 +4969,7 @@ class OpSecGUI(tk.Tk):
         fail_cnt = sum(1 for r in rows if r.get("result") == "Fail")
         na_cnt = sum(1 for r in rows if r.get("result") == "N/A")
 
-        lines = [""]
+        lines = []
         if include_banner:
             ts_str = (
                 timestamp.replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
@@ -4844,7 +4986,7 @@ class OpSecGUI(tk.Tk):
             f"{'Status':<{w_stat}}  "
             f"{'Reference':<{w_ref}}  "
             f"{'Result':<{w_res}}  "
-            f"{'MITRE ATT&CK':<{w_mitre}}"
+            f"{'MITRE ATT&CK (Related Scenarios)':<{w_mitre}}"
         ).rstrip()
         lines.append(header)
         lines.append(sep)
@@ -4882,7 +5024,6 @@ class OpSecGUI(tk.Tk):
         if isinstance(score_rows, list) and score_rows:
             return self._build_summary_report(
                 score_rows,
-                score=score,
                 hostname=hostname,
                 timestamp=timestamp,
                 include_banner=True,
@@ -4891,8 +5032,888 @@ class OpSecGUI(tk.Tk):
         report_text = self.data_cache.get("last_report", "")
         return report_text.rstrip("\n") if report_text else None
 
-    # --- Generate the TXT report using the new module (with hostname) ---
-    def generate_full_txt_report(self, selected_nodes=None):
+    _SUMMARY_NODE_KEY_MAP = {
+        "Endpoint Protection": "Endpoint_Security_Settings",
+        "Host-based Firewall": "Endpoint_Security_Settings",
+        "Network Gateway": "Gateway_Discovery",
+        "Auto Screen Lock": "Endpoint_Security_Settings",
+        "Elevation Prompt": "Endpoint_Security_Settings",
+        "Memory Integrity": "Endpoint_Security_Settings",
+        "Boot Security Layer": "Endpoint_Security_Settings",
+        "System Restore": "Endpoint_Security_Settings",
+        "Disk Encryption": "Endpoint_Security_Settings",
+        "LAPS Protection": "Domain_Settings",
+        "Credential Security": "Credential_Integrity",
+        "Domain Settings": "Domain_Settings",
+        "Password Policy": "Password_Policy",
+        "Windows Environment": "Windows_Environment",
+        "Bluetooth Component": "Remote_Access_Settings",
+        "PowerShell Remoting": "Remote_Access_Settings",
+        "RPC Print Spooler": "Remote_Access_Settings",
+        "SMBv1 Protocol": "Remote_Access_Settings",
+        "SMBv2 Protocol": "Remote_Access_Settings",
+        "Network Shares": "Detect_Shared_Folders",
+        "FTP Service": "Remote_Access_Settings",
+        "DCOM Service": "Remote_Access_Settings",
+        "WinRM Service": "Remote_Access_Settings",
+        "Remote Desktop": "Remote_Access_Settings",
+        "NTLM Configuration": "Domain_Settings",
+        "Proxy Configuration": "Proxy_Configuration",
+        "SSL/TLS Interception": "SSL/TLS_Interception",
+        "Suspicious Activity": "Scan_Suspicious_Activity",
+    }
+
+    @staticmethod
+    def _html_node_anchor_id(key):
+        safe = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(key or "node")).strip("-").lower()
+        return f"node-{safe or 'item'}"
+
+    @staticmethod
+    def _highlight_html_node_body(key, raw_text):
+        """Escape node output safely and apply bold-red highlights matching the GUI view."""
+        bracket_marker_nodes = {
+            "Endpoint_Security_Settings",
+            "Remote_Access_Settings",
+            "Domain_Settings",
+            "Windows_Environment",
+            "Credential_Integrity",
+            "OS_Version_Status",
+            "Password_Policy",
+            "Network_Settings",
+            "Proxy_Configuration",
+            "SSL/TLS_Interception",
+        }
+        has_alert = False
+        rendered_lines = []
+        for line in str(raw_text or "").split("\n"):
+            if key in bracket_marker_nodes and "[!]" in line:
+                has_alert = True
+                parts = line.split("[!]")
+                rendered_lines.append(
+                    '<span class="alert-mark">[!]</span>'.join(
+                        html.escape(part, quote=True) for part in parts
+                    )
+                )
+            elif key == "Detect_Shared_Folders" and ("\u26a0" in line):
+                has_alert = True
+                out = []
+                last = 0
+                for m_warn in re.finditer(r"\u26a0\ufe0f?", line):
+                    out.append(html.escape(line[last:m_warn.start()], quote=True))
+                    out.append(f'<span class="alert-mark">{html.escape(m_warn.group(0), quote=True)}</span>')
+                    last = m_warn.end()
+                out.append(html.escape(line[last:], quote=True))
+                rendered_lines.append("".join(out))
+            elif key == "Gateway_Discovery" and line.lstrip().startswith("Management Ports:") and ":" in line:
+                colon_idx = line.find(":")
+                prefix = html.escape(line[:colon_idx + 1], quote=True)
+                val_part = line[colon_idx + 1:]
+                chunks = []
+                for idx_e, entry in enumerate(val_part.split(",")):
+                    sep_txt = "," if idx_e > 0 else ""
+                    stripped = entry.strip()
+                    if stripped and "exposed" in stripped.lower():
+                        has_alert = True
+                        lead_len = len(entry) - len(entry.lstrip())
+                        trail_len = len(entry) - len(entry.rstrip())
+                        lead = html.escape(entry[:lead_len], quote=True)
+                        core = html.escape(stripped, quote=True)
+                        trail = html.escape(entry[len(entry) - trail_len:] if trail_len else "", quote=True)
+                        chunks.append(f'{sep_txt}{lead}<span class="alert-mark">{core}</span>{trail}')
+                    else:
+                        chunks.append(sep_txt + html.escape(entry, quote=True))
+                rendered_lines.append(prefix + "".join(chunks))
+            else:
+                rendered_lines.append(html.escape(line, quote=True))
+        return "\n".join(rendered_lines), has_alert
+
+    def _format_node_for_html(self, value):
+        """Convert cached audit node value to clean readable text while omitting internal '_' keys."""
+        if isinstance(value, str):
+            return value.strip("\n")
+
+        def _fmt_nested(obj, indent=0):
+            pad = "  " * indent
+            if isinstance(obj, dict):
+                out = []
+                for k, v in obj.items():
+                    if str(k).startswith("_"):
+                        continue
+                    if isinstance(v, (dict, list)):
+                        out.append(f"{pad}{k}:")
+                        out.append(_fmt_nested(v, indent + 1))
+                    else:
+                        out.append(f"{pad}{k}: {v}")
+                return "\n".join(out)
+            if isinstance(obj, list):
+                out = []
+                for item in obj:
+                    if isinstance(item, (dict, list)):
+                        out.append(_fmt_nested(item, indent))
+                    else:
+                        out.append(f"{pad}- {item}")
+                return "\n".join(out)
+            return f"{pad}{obj}"
+
+        return _fmt_nested(value).strip("\n")
+
+    def _build_html_report(self, selected_nodes=None, theme_mode=None):
+        """Build a self-contained, offline, XSS-safe HTML security report matching Dark/Light theme."""
+        active_theme = (theme_mode or getattr(self, "_theme_mode", "dark") or "dark").strip().lower()
+        if active_theme not in ("dark", "light"):
+            active_theme = "dark"
+
+        hostname = getattr(self, "hostname", "Unknown Host")
+        fqdn = getattr(self, "FQDN", hostname) or hostname
+        score_rows = self.data_cache.get("score_rows")
+        report_text = self.data_cache.get("last_report", "")
+        timestamp = self.data_cache.get("report_timestamp", datetime.now())
+        if isinstance(timestamp, datetime):
+            ts_str = timestamp.replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            ts_str = str(timestamp)
+
+        rows = score_rows if isinstance(score_rows, list) else []
+        pass_cnt = sum(1 for r in rows if r.get("result") == "Pass")
+        fail_cnt = sum(1 for r in rows if r.get("result") == "Fail")
+        na_cnt = sum(1 for r in rows if r.get("result") == "N/A")
+        total_cnt = len(rows)
+        eval_cnt = pass_cnt + fail_cnt
+        pass_rate_pct = round((pass_cnt / eval_cnt) * 100) if eval_cnt > 0 else 0
+
+        bar_denom = max(1, pass_cnt + fail_cnt + na_cnt)
+        pass_w = round((pass_cnt / bar_denom) * 100, 2)
+        fail_w = round((fail_cnt / bar_denom) * 100, 2)
+        na_w = round(max(0.0, 100.0 - pass_w - fail_w), 2) if na_cnt > 0 else 0.0
+        cov_summary_html = (
+            f"<strong>{pass_cnt}</strong> of <strong>{eval_cnt}</strong> evaluated controls passed "
+            f"(<strong>{pass_rate_pct}%</strong>)"
+            if eval_cnt > 0
+            else "No evaluated controls"
+        )
+
+        directory_label = "Unknown"
+        for r in rows:
+            if r.get("element") == "Domain Settings" and r.get("reference") not in (None, "", "N/A"):
+                directory_label = str(r.get("reference"))
+                break
+
+        # Resolve display titles for selected nodes
+        title_map = {k: t for k, t, _, _ in getattr(self, "checks", [])}
+        selected_set = set(selected_nodes or [])
+        included_keys = [
+            k for k in self.data_cache.keys()
+            if k in selected_set
+            and k not in ("last_report", "score_rows", "security_score", "report_timestamp")
+        ]
+        included_set = set(included_keys)
+
+        # Build Summary Table HTML rows
+        summary_rows_html = []
+        for r in rows:
+            elem = str(r.get("element") or "Unknown")
+            stat = str(r.get("status") or "Unknown")
+            ref = str(r.get("reference") or "Default")
+            res = str(r.get("result") or "Unknown")
+            mitre = (
+                str(r.get("mitre") or self._SUMMARY_MITRE_MAP.get(elem, "–"))
+                if res == "Fail"
+                else "–"
+            )
+
+            res_key = res.lower() if res in ("Pass", "Fail") else "na"
+            row_cls = "row-fail" if res == "Fail" else ("row-na" if res_key == "na" else "row-pass")
+            badge_cls = "badge-fail" if res == "Fail" else ("badge-pass" if res == "Pass" else "badge-na")
+
+            node_key = self._SUMMARY_NODE_KEY_MAP.get(elem)
+            elem_esc = html.escape(elem, quote=True)
+            if node_key and node_key in included_set:
+                anchor_id = self._html_node_anchor_id(node_key)
+                elem_cell = f'<a class="jump-link" href="#{anchor_id}">{elem_esc}</a>'
+            else:
+                elem_cell = f'<span class="elem-name">{elem_esc}</span>'
+
+            stat_cls = "status-fail" if res == "Fail" else ("status-na" if res_key == "na" else "")
+
+            summary_rows_html.append(
+                f'<tr class="{row_cls}" data-res="{res_key}">'
+                f'<td>{elem_cell}</td>'
+                f'<td class="{stat_cls}">{html.escape(stat, quote=True)}</td>'
+                f'<td class="muted">{html.escape(ref, quote=True)}</td>'
+                f'<td><span class="pill {badge_cls}">{html.escape(res, quote=True)}</span></td>'
+                f'<td class="muted mitre-cell">{html.escape(mitre, quote=True)}</td>'
+                f'</tr>'
+            )
+
+        if summary_rows_html:
+            summary_section_html = (
+                '<div class="table-wrap">'
+                '<table class="summary-table">'
+                '<thead><tr>'
+                '<th>Security Element</th>'
+                '<th>Status</th>'
+                '<th>Reference</th>'
+                '<th>Result</th>'
+                '<th>MITRE ATT&amp;CK (Related Scenarios)</th>'
+                '</tr></thead>'
+                f'<tbody id="summary-tbody">{"".join(summary_rows_html)}</tbody>'
+                '</table></div>'
+            )
+        elif report_text:
+            summary_section_html = (
+                f'<pre class="node-pre">{html.escape(report_text.strip(), quote=True)}</pre>'
+            )
+        else:
+            summary_section_html = '<p class="muted empty-note">No summary score data available.</p>'
+
+        # Build Detailed Node Sections + Quick Jump Navigation
+        nav_pills_html = []
+        detail_cards_html = []
+        for key in included_keys:
+            disp_title = title_map.get(key, key.replace("_", " "))
+            anchor_id = self._html_node_anchor_id(key)
+            body_plain = self._format_node_for_html(self.data_cache.get(key))
+            body_html, has_alert = self._highlight_html_node_body(key, body_plain)
+            dot_html = '<span class="nav-dot alert"></span>' if has_alert else '<span class="nav-dot ok"></span>'
+            nav_pills_html.append(
+                f'<a class="nav-pill" href="#{anchor_id}">{dot_html}{html.escape(disp_title, quote=True)}</a>'
+            )
+            status_chip = (
+                '<span class="pill badge-fail">Alert Detected</span>'
+                if has_alert
+                else '<span class="pill badge-neutral">Reviewed</span>'
+            )
+            detail_cards_html.append(
+                f'<details id="{anchor_id}" open class="card node-card">'
+                f'<summary class="node-summary">'
+                f'<div class="node-title-wrap">'
+                f'<span class="chev">▾</span>'
+                f'<span class="node-title">{html.escape(disp_title, quote=True)}</span>'
+                f'</div>'
+                f'<div class="node-meta">'
+                f'{status_chip}'
+                f'<a class="top-link no-print" href="#top" onclick="event.stopPropagation()">↑ Top</a>'
+                f'</div>'
+                f'</summary>'
+                f'<pre class="node-pre">{body_html}</pre>'
+                f'</details>'
+            )
+
+        quick_nav_html = ""
+        if nav_pills_html:
+            quick_nav_html = (
+                '<section class="card quick-nav no-print">'
+                '<div class="quick-nav-label">Included Audit Sections</div>'
+                f'<div class="quick-nav-pills">{"".join(nav_pills_html)}</div>'
+                '</section>'
+            )
+
+        details_block_html = ""
+        if detail_cards_html:
+            details_block_html = (
+                '<section class="details-stack">'
+                '<div class="section-bar">'
+                '<h2>Detailed Audit Modules</h2>'
+                '<div class="section-actions no-print">'
+                '<button type="button" class="ctl-btn" onclick="toggleAllDetails(true)">Expand All</button>'
+                '<button type="button" class="ctl-btn" onclick="toggleAllDetails(false)">Collapse All</button>'
+                '</div>'
+                '</div>'
+                f'{"".join(detail_cards_html)}'
+                '</section>'
+            )
+
+        app_name_esc = html.escape(str(self.APP_NAME), quote=True)
+        ver_esc = html.escape(str(self.CURRENT_VERSION), quote=True)
+        fqdn_esc = html.escape(str(fqdn), quote=True)
+        ts_esc = html.escape(ts_str, quote=True)
+        dir_esc = html.escape(directory_label, quote=True)
+        toggle_label = "Light Mode" if active_theme == "dark" else "Dark Mode"
+
+        return f"""<!DOCTYPE html>
+<html lang="en" data-theme="{active_theme}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{app_name_esc} {ver_esc} — Security Report ({fqdn_esc})</title>
+  <style>
+    :root {{
+      --teal: #00b2a9;
+      --teal-bright: #00d1c1;
+      --navy: #0b3954;
+    }}
+    :root[data-theme="dark"] {{
+      --bg-page: #0d1117;
+      --bg-card: #161b22;
+      --bg-card-alt: #1b2028;
+      --bg-pre: #11161d;
+      --bg-hover: #1f2937;
+      --bg-fail-row: rgba(248, 113, 113, 0.08);
+      --border: #2e3746;
+      --fg-primary: #e6edf3;
+      --fg-muted: #9aa5b4;
+      --fg-link: #60a5fa;
+      --fg-pass: #4ade80;
+      --bg-pass: rgba(74, 222, 128, 0.14);
+      --border-pass: rgba(74, 222, 128, 0.35);
+      --fg-fail: #f87171;
+      --bg-fail: rgba(248, 113, 113, 0.15);
+      --border-fail: rgba(248, 113, 113, 0.38);
+      --fg-warn: #fbbf24;
+      --fg-na: #94a3b8;
+      --bg-na: rgba(148, 163, 184, 0.14);
+      --border-na: rgba(148, 163, 184, 0.28);
+      --header-bg: linear-gradient(135deg, #0d2233 0%, #0f3649 55%, #006663 100%);
+      --ring-track: #263040;
+      --shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+    }}
+    :root[data-theme="light"] {{
+      --bg-page: #f1f5f9;
+      --bg-card: #ffffff;
+      --bg-card-alt: #f8fafc;
+      --bg-pre: #f8fafc;
+      --bg-hover: #f1f5f9;
+      --bg-fail-row: rgba(225, 29, 72, 0.05);
+      --border: #cbd5e1;
+      --fg-primary: #0f172a;
+      --fg-muted: #475569;
+      --fg-link: #0369a1;
+      --fg-pass: #15803d;
+      --bg-pass: #dcfce7;
+      --border-pass: #86efac;
+      --fg-fail: #dc2626;
+      --bg-fail: #ffe4e6;
+      --border-fail: #fda4af;
+      --fg-warn: #b45309;
+      --fg-na: #475569;
+      --bg-na: #e2e8f0;
+      --border-na: #cbd5e1;
+      --header-bg: linear-gradient(135deg, #0b3954 0%, #0e4d64 55%, #008c87 100%);
+      --ring-track: #e2e8f0;
+      --shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+    }}
+    * {{ box-sizing: border-box; }}
+    html {{ scroll-behavior: smooth; }}
+    body {{
+      margin: 0;
+      padding: 20px 16px 40px;
+      background: var(--bg-page);
+      color: var(--fg-primary);
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      line-height: 1.5;
+    }}
+    .wrap {{
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }}
+    .card {{
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }}
+    .banner {{
+      background: var(--header-bg);
+      color: #ffffff;
+      padding: 18px 22px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }}
+    .brand {{
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }}
+    .logo-box {{
+      width: 44px;
+      height: 44px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }}
+    .brand h1 {{
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }}
+    .brand-sub {{
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.82);
+      margin-top: 2px;
+    }}
+    .banner-right {{
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+    }}
+    .host-meta {{
+      font-size: 12px;
+      text-align: right;
+      color: rgba(255, 255, 255, 0.9);
+      line-height: 1.45;
+    }}
+    .host-meta span.lbl {{ color: rgba(255, 255, 255, 0.68); }}
+    .mono {{ font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; }}
+    .banner-actions {{
+      display: flex;
+      gap: 8px;
+      margin-top: 2px;
+    }}
+    .hdr-btn {{
+      background: rgba(255, 255, 255, 0.16);
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .hdr-btn:hover {{ background: rgba(255, 255, 255, 0.26); }}
+    .kpi-strip {{
+      padding: 16px 22px;
+      background: var(--bg-card);
+    }}
+    .cov-head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 8px;
+      font-size: 12px;
+    }}
+    .cov-title {{
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--fg-muted);
+      font-weight: 700;
+    }}
+    .cov-bar {{
+      height: 10px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--ring-track);
+      display: flex;
+      gap: 2px;
+      margin-bottom: 14px;
+    }}
+    .seg-pass {{ background: #22c55e; }}
+    .seg-fail {{ background: #ef4444; }}
+    .seg-na {{ background: #64748b; }}
+    .kpi-grid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(90px, 1fr));
+      gap: 12px;
+    }}
+    .kpi-card {{
+      border-radius: 9px;
+      padding: 10px 12px;
+      text-align: center;
+      border: 1px solid var(--border);
+      background: var(--bg-card-alt);
+    }}
+    .kpi-pass {{ background: var(--bg-pass); border-color: var(--border-pass); color: var(--fg-pass); }}
+    .kpi-fail {{ background: var(--bg-fail); border-color: var(--border-fail); color: var(--fg-fail); }}
+    .kpi-na {{ background: var(--bg-na); border-color: var(--border-na); color: var(--fg-na); }}
+    .kpi-num {{ font-size: 20px; font-weight: 700; line-height: 1.15; }}
+    .kpi-lbl {{ font-size: 11px; font-weight: 600; margin-top: 2px; opacity: 0.92; }}
+    .card-head {{
+      padding: 12px 18px;
+      background: var(--bg-card-alt);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }}
+    .card-head h2 {{ margin: 0; font-size: 14px; font-weight: 700; }}
+    .filter-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }}
+    .search-input {{
+      background: var(--bg-pre);
+      color: var(--fg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      width: 210px;
+    }}
+    .search-input:focus {{ outline: none; border-color: var(--teal); }}
+    .ctl-btn {{
+      background: var(--bg-card);
+      color: var(--fg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .ctl-btn:hover {{ background: var(--bg-hover); }}
+    .ctl-btn.active {{
+      background: var(--teal);
+      border-color: var(--teal);
+      color: #ffffff;
+    }}
+    .table-wrap {{ overflow-x: auto; }}
+    .summary-table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }}
+    .summary-table th {{
+      text-align: left;
+      padding: 10px 14px;
+      background: var(--bg-card-alt);
+      color: var(--fg-muted);
+      font-weight: 600;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }}
+    .summary-table td {{
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }}
+    .summary-table tr:last-child td {{ border-bottom: none; }}
+    .summary-table tbody tr:hover {{ background: var(--bg-hover); }}
+    .summary-table tbody tr.row-fail {{ background: var(--bg-fail-row); }}
+    .summary-table tbody tr.row-na {{ opacity: 0.78; }}
+    .elem-name {{ font-weight: 600; }}
+    .jump-link {{
+      color: var(--fg-link);
+      font-weight: 600;
+      text-decoration: none;
+    }}
+    .jump-link:hover {{ text-decoration: underline; }}
+    .status-fail {{ color: var(--fg-fail); font-weight: 600; }}
+    .status-na, .muted {{ color: var(--fg-muted); }}
+    .mitre-cell {{ font-family: Consolas, ui-monospace, monospace; font-size: 11.5px; }}
+    .pill {{
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }}
+    .badge-pass {{ background: var(--bg-pass); color: var(--fg-pass); border-color: var(--border-pass); }}
+    .badge-fail {{ background: var(--bg-fail); color: var(--fg-fail); border-color: var(--border-fail); }}
+    .badge-na, .badge-neutral {{ background: var(--bg-na); color: var(--fg-na); border-color: var(--border-na); }}
+    .quick-nav {{
+      padding: 12px 18px;
+    }}
+    .quick-nav-label {{
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--fg-muted);
+      font-weight: 700;
+      margin-bottom: 8px;
+    }}
+    .quick-nav-pills {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }}
+    .nav-pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border);
+      color: var(--fg-primary);
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 500;
+    }}
+    .nav-pill:hover {{ border-color: var(--teal); color: var(--fg-link); }}
+    .nav-dot {{ width: 7px; height: 7px; border-radius: 50%; display: inline-block; }}
+    .nav-dot.alert {{ background: var(--fg-fail); }}
+    .nav-dot.ok {{ background: var(--fg-pass); }}
+    .details-stack {{
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }}
+    .section-bar {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 2px 4px;
+    }}
+    .section-bar h2 {{ margin: 0; font-size: 15px; font-weight: 700; }}
+    .section-actions {{ display: flex; gap: 6px; }}
+    .node-card > summary {{ list-style: none; }}
+    .node-card > summary::-webkit-details-marker {{ display: none; }}
+    .node-summary {{
+      padding: 11px 16px;
+      background: var(--bg-card-alt);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      user-select: none;
+    }}
+    .node-card:not([open]) .node-summary {{ border-bottom: none; }}
+    .node-card:not([open]) .chev {{ transform: rotate(-90deg); }}
+    .node-title-wrap {{ display: flex; align-items: center; gap: 8px; }}
+    .chev {{
+      display: inline-block;
+      transition: transform 0.15s ease;
+      color: var(--fg-muted);
+      font-size: 12px;
+    }}
+    .node-title {{ font-size: 13.5px; font-weight: 700; }}
+    .node-meta {{ display: flex; align-items: center; gap: 10px; }}
+    .top-link {{
+      color: var(--fg-muted);
+      text-decoration: none;
+      font-size: 11.5px;
+      font-weight: 600;
+    }}
+    .top-link:hover {{ color: var(--fg-link); }}
+    .node-pre {{
+      margin: 0;
+      padding: 14px 16px;
+      background: var(--bg-pre);
+      color: var(--fg-primary);
+      font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
+      font-size: 12px;
+      line-height: 1.48;
+      overflow-x: auto;
+      white-space: pre;
+    }}
+    .alert-mark {{
+      color: var(--fg-fail);
+      font-weight: 700;
+    }}
+    .empty-note {{ padding: 14px 18px; margin: 0; }}
+    footer {{
+      text-align: center;
+      font-size: 11.5px;
+      color: var(--fg-muted);
+      padding-top: 6px;
+    }}
+    @media (max-width: 720px) {{
+      .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }}
+      .banner-right {{ align-items: flex-start; }}
+      .host-meta {{ text-align: left; }}
+      .search-input {{ width: 100%; }}
+    }}
+    @media print {{
+      :root, :root[data-theme="dark"], :root[data-theme="light"] {{
+        --bg-page: #ffffff;
+        --bg-card: #ffffff;
+        --bg-card-alt: #f8fafc;
+        --bg-pre: #f8fafc;
+        --border: #cbd5e1;
+        --fg-primary: #0f172a;
+        --fg-muted: #475569;
+        --fg-link: #0369a1;
+        --fg-pass: #15803d;
+        --bg-pass: #dcfce7;
+        --border-pass: #86efac;
+        --fg-fail: #dc2626;
+        --bg-fail: #ffe4e6;
+        --border-fail: #fda4af;
+        --fg-na: #475569;
+        --bg-na: #e2e8f0;
+        --border-na: #cbd5e1;
+        --shadow: none;
+      }}
+      body {{ padding: 0; background: #ffffff; }}
+      .no-print {{ display: none !important; }}
+      .card {{ break-inside: avoid; }}
+      .node-pre {{ white-space: pre-wrap; word-break: break-word; font-size: 10.5px; }}
+    }}
+  </style>
+</head>
+<body>
+  <div id="top" class="wrap">
+    <header class="card">
+      <div class="banner">
+        <div class="brand">
+          <div class="logo-box" aria-hidden="true">
+            <svg viewBox="0 0 36 36" width="28" height="28" fill="none">
+              <path d="M18 3L5 8.5V17.5C5 25.4 10.6 31.6 18 34C25.4 31.6 31 25.4 31 17.5V8.5L18 3Z" fill="#00c4bc" stroke="#ffffff" stroke-width="1.5"/>
+              <rect x="13" y="16" width="10" height="8.5" rx="2" fill="#0b3954"/>
+              <path d="M15 16V13.5C15 11.8 16.3 10.5 18 10.5C19.7 10.5 21 11.8 21 13.5V16" stroke="#0b3954" stroke-width="2.2" stroke-linecap="round"/>
+              <circle cx="18" cy="19.8" r="1.3" fill="#ffffff"/>
+            </svg>
+          </div>
+          <div>
+            <h1>{app_name_esc} {ver_esc}</h1>
+            <div class="brand-sub">Extended Security Audit Report</div>
+          </div>
+        </div>
+        <div class="banner-right">
+          <div class="host-meta">
+            <div><span class="lbl">Device:</span> <strong class="mono">{fqdn_esc}</strong></div>
+            <div><span class="lbl">Generated:</span> <span class="mono">{ts_esc}</span></div>
+            <div><span class="lbl">Directory:</span> <span>{dir_esc}</span></div>
+          </div>
+          <div class="banner-actions no-print">
+            <button type="button" id="theme-toggle-btn" class="hdr-btn" onclick="toggleTheme()">{toggle_label}</button>
+            <button type="button" class="hdr-btn" onclick="window.print()">Print / PDF</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="cov-head">
+          <span class="cov-title">Audit Results Breakdown</span>
+          <span>{cov_summary_html}</span>
+        </div>
+        <div class="cov-bar" aria-label="Passed {pass_cnt}, Failed {fail_cnt}, N/A {na_cnt}">
+          {f'<div class="seg-pass" style="width: {pass_w}%"></div>' if pass_cnt > 0 else ''}
+          {f'<div class="seg-fail" style="width: {fail_w}%"></div>' if fail_cnt > 0 else ''}
+          {f'<div class="seg-na" style="width: {na_w}%"></div>' if na_cnt > 0 else ''}
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-num">{total_cnt}</div>
+            <div class="kpi-lbl">Total Controls</div>
+          </div>
+          <div class="kpi-card kpi-pass">
+            <div class="kpi-num">{pass_cnt}</div>
+            <div class="kpi-lbl">Passed</div>
+          </div>
+          <div class="kpi-card kpi-fail">
+            <div class="kpi-num">{fail_cnt}</div>
+            <div class="kpi-lbl">Failed</div>
+          </div>
+          <div class="kpi-card kpi-na">
+            <div class="kpi-num">{na_cnt}</div>
+            <div class="kpi-lbl">N/A</div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Summary Report</h2>
+        <div class="filter-bar no-print">
+          <input id="summary-search" class="search-input" type="text" placeholder="Filter element, reference, MITRE..." oninput="applySummaryFilter()" />
+          <button type="button" id="flt-all" class="ctl-btn active" onclick="setSummaryFilter('all')">All</button>
+          <button type="button" id="flt-fail" class="ctl-btn" onclick="setSummaryFilter('fail')">Fail ({fail_cnt})</button>
+          <button type="button" id="flt-pass" class="ctl-btn" onclick="setSummaryFilter('pass')">Pass ({pass_cnt})</button>
+        </div>
+      </div>
+      {summary_section_html}
+    </section>
+
+    {quick_nav_html}
+    {details_block_html}
+
+    <footer>Generated offline by {app_name_esc} {ver_esc} for {fqdn_esc} on {ts_esc}</footer>
+  </div>
+
+  <script>
+    var currentFilter = "all";
+    function setSummaryFilter(mode) {{
+      currentFilter = mode;
+      ["all", "fail", "pass"].forEach(function(m) {{
+        var btn = document.getElementById("flt-" + m);
+        if (btn) btn.className = (m === mode) ? "ctl-btn active" : "ctl-btn";
+      }});
+      applySummaryFilter();
+    }}
+    function applySummaryFilter() {{
+      var qEl = document.getElementById("summary-search");
+      var q = qEl ? (qEl.value || "").toLowerCase() : "";
+      var rows = document.querySelectorAll("#summary-tbody tr");
+      rows.forEach(function(tr) {{
+        var res = tr.getAttribute("data-res") || "";
+        var modeOk = (currentFilter === "all") || (res === currentFilter);
+        var textOk = !q || (tr.textContent || "").toLowerCase().indexOf(q) !== -1;
+        tr.style.display = (modeOk && textOk) ? "" : "none";
+      }});
+    }}
+    function toggleAllDetails(openState) {{
+      document.querySelectorAll("details.node-card").forEach(function(d) {{
+        d.open = !!openState;
+      }});
+    }}
+    function toggleTheme() {{
+      var root = document.documentElement;
+      var next = (root.getAttribute("data-theme") === "dark") ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      var btn = document.getElementById("theme-toggle-btn");
+      if (btn) btn.textContent = (next === "dark") ? "Light Mode" : "Dark Mode";
+    }}
+  </script>
+</body>
+</html>
+"""
+
+    def _export_html_report(self, selected_nodes):
+        """Prompt for save location and write the self-contained colored HTML report."""
+        hostname = getattr(self, "hostname", "Host") or "Host"
+        safe_host = re.sub(r"[^A-Za-z0-9._-]+", "_", str(hostname)).strip("_") or "Host"
+        ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        output_path = filedialog.asksaveasfilename(
+            defaultextension=".html",
+            initialfile=f"Secuditor_Report_{safe_host}_{ts_file}.html",
+            filetypes=[("HTML Report", "*.html"), ("All Files", "*.*")],
+            title="Export HTML Report",
+        )
+        if not output_path:
+            return
+
+        try:
+            html_content = self._build_html_report(
+                selected_nodes=selected_nodes,
+                theme_mode=getattr(self, "_theme_mode", "dark"),
+            )
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(html_content)
+
+            open_now = messagebox.askyesno(
+                "Export Report",
+                f"HTML Report saved to:\n{output_path}\n\nOpen report in your default browser?",
+                parent=self,
+            )
+            if open_now:
+                webbrowser.open(Path(output_path).resolve().as_uri())
+        except Exception as e:
+            messagebox.showerror(
+                "Export Report",
+                f"Failed to save HTML report: {e}",
+                parent=self,
+            )
+
+    # --- Generate the report (HTML or TXT) via Report Building modal ---
+    def generate_full_txt_report(self, selected_nodes=None, report_format="html"):
 
         if selected_nodes is None:
             p = self._palette()
@@ -4920,7 +5941,7 @@ class OpSecGUI(tk.Tk):
 
             # Center over the main window
             panel_width = 280
-            panel_height = main_h - 240
+            panel_height = max(360, main_h - 180)
 
             x = main_x + (main_w - panel_width) // 2
             y = main_y + (main_h - panel_height) // 2
@@ -4933,7 +5954,41 @@ class OpSecGUI(tk.Tk):
                 bg=p["bg_chrome"],
                 fg=p["fg_primary"],
                 font=("Segoe UI", 10, "bold")
-            ).pack(pady=10)
+            ).pack(pady=(10, 6))
+
+            # --- Option B: Segmented Format Toggle (HTML / TXT) ---
+            fmt_var = tk.StringVar(value="html")
+            seg_wrap = tk.Frame(
+                win,
+                bg=p["bg_surface"],
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                bd=0,
+            )
+            seg_wrap.pack(fill="x", padx=12, pady=(0, 8))
+            seg_wrap.grid_columnconfigure(0, weight=1, uniform="fmt_seg")
+            seg_wrap.grid_columnconfigure(1, weight=1, uniform="fmt_seg")
+
+            btn_fmt_html = tk.Button(
+                seg_wrap,
+                text="HTML (Colored)",
+                relief="flat",
+                bd=0,
+                cursor="hand2",
+                font=("Segoe UI", 9, "bold"),
+                pady=4,
+            )
+            btn_fmt_txt = tk.Button(
+                seg_wrap,
+                text="TXT (Plain)",
+                relief="flat",
+                bd=0,
+                cursor="hand2",
+                font=("Segoe UI", 9),
+                pady=4,
+            )
+            btn_fmt_html.grid(row=0, column=0, sticky="ew", padx=(2, 1), pady=2)
+            btn_fmt_txt.grid(row=0, column=1, sticky="ew", padx=(1, 2), pady=2)
 
             vars_dict = {}
 
@@ -4956,7 +6011,7 @@ class OpSecGUI(tk.Tk):
             scrollbar.pack(side="right", fill="y")
 
             for key in self.data_cache.keys():
-                if key in ("last_report", "score_rows", "security_score", "score_verdict", "report_timestamp", "Scan_Sensitive_Paths", "Scan_Suspicious_Activity", "Scan_Web_Browsers", "Security_Events", "Windows_Events"):
+                if key in ("last_report", "score_rows", "security_score", "report_timestamp", "Scan_Sensitive_Paths", "Scan_Suspicious_Activity", "Scan_Web_Browsers", "Security_Events", "Windows_Events"):
                     continue
 
                 var = tk.BooleanVar(value=False)
@@ -4997,12 +6052,16 @@ class OpSecGUI(tk.Tk):
 
             def export():
                 selected = [k for k, v in vars_dict.items() if v.get()]
+                chosen_fmt = fmt_var.get()
                 win.destroy()
-                self.generate_full_txt_report(selected)
+                if chosen_fmt == "html":
+                    self._export_html_report(selected)
+                else:
+                    self.generate_full_txt_report(selected, report_format="txt")
 
-            tk.Button(
+            save_btn = tk.Button(
                 bottom,
-                text="Save Report",
+                text="Save HTML",
                 command=export,
                 bg=p["dialog_btn_bg"],
                 fg=p["fg_primary"],
@@ -5011,17 +6070,60 @@ class OpSecGUI(tk.Tk):
                 relief=p["dialog_btn_relief"],
                 bd=p["dialog_btn_bd"],
                 font=("Segoe UI", 10)
-            ).pack(side="right", padx=(5, 10), pady=10)
+            )
+            save_btn.pack(side="right", padx=(5, 10), pady=10)
+
+            def _apply_format_toggle(target_fmt):
+                fmt_var.set(target_fmt)
+                if target_fmt == "html":
+                    btn_fmt_html.configure(
+                        bg="#008C87",
+                        fg="#FFFFFF",
+                        activebackground="#007A76",
+                        activeforeground="#FFFFFF",
+                        font=("Segoe UI", 9, "bold"),
+                    )
+                    btn_fmt_txt.configure(
+                        bg=p["bg_surface"],
+                        fg=p["fg_muted"],
+                        activebackground=p["bg_hover"],
+                        activeforeground=p["fg_primary"],
+                        font=("Segoe UI", 9),
+                    )
+                    save_btn.configure(text="Save HTML")
+                else:
+                    btn_fmt_txt.configure(
+                        bg="#0078D7",
+                        fg="#FFFFFF",
+                        activebackground="#0066B8",
+                        activeforeground="#FFFFFF",
+                        font=("Segoe UI", 9, "bold"),
+                    )
+                    btn_fmt_html.configure(
+                        bg=p["bg_surface"],
+                        fg=p["fg_muted"],
+                        activebackground=p["bg_hover"],
+                        activeforeground=p["fg_primary"],
+                        font=("Segoe UI", 9),
+                    )
+                    save_btn.configure(text="Save TXT")
+
+            btn_fmt_html.configure(command=lambda: _apply_format_toggle("html"))
+            btn_fmt_txt.configure(command=lambda: _apply_format_toggle("txt"))
+            _apply_format_toggle("html")
 
             _apply_dark_titlebar(win, dark=(self._theme_mode == "dark"))
             attach_native_modal(self, win)  # 👈 show ONLY when fully ready
 
             return
 
+        if report_format == "html":
+            self._export_html_report(selected_nodes)
+            return
+
         # REPORT GENERATION MODE
         hostname = getattr(self, "hostname", "Unknown Host")
         score = self.data_cache.get("security_score", None)
-        verdict = self.data_cache.get("score_verdict", "Unknown")
         report_text = self.data_cache.get("last_report", "")
         timestamp = self.data_cache.get("report_timestamp", datetime.now())
 
@@ -5047,7 +6149,6 @@ class OpSecGUI(tk.Tk):
         if isinstance(score_rows, list) and score_rows and score is not None:
             summary_block = self._build_summary_report(
                 score_rows,
-                score=score,
                 hostname=hostname,
                 timestamp=timestamp,
                 include_banner=True,
@@ -5184,6 +6285,11 @@ def _run_standalone_tool(tool_name, parent_geom=None, theme_mode="light"):
     set_theme_mode(theme_mode)
     if tool_name == "trafficflow":
         win = TrafficFlow(parent=None).run(parent_geom=parent_geom)
+        start_tool_theme_listener(win)
+        win.mainloop()
+        return 0
+    if tool_name == "ping":
+        win = PingTool(parent=None).run(parent_geom=parent_geom)
         start_tool_theme_listener(win)
         win.mainloop()
         return 0

@@ -3,7 +3,20 @@ All notable changes to **Secuditor Lite** are documented in this file.
 
 ---
 
-## [2.4.6] – 2026-12-07 Latest
+## [2.5.0] – 2026-12-14 Latest
+- Added a Ping utility (ICMP and optional TCP port ping with IPv6 support) accessible from the toolbar
+- Added Windows Defender protection status and broad exclusion checks to Endpoint Security
+- Added PowerShell hardening and Application Control checks to Endpoint Security
+- Added `hosts` file tampering detection to Network Configuration
+- Added a system-level Windows Environment Integrity module
+- Added a structured HTML report with a light/dark theme toggle
+- Improved Traffic Flow with expandable outbound entries, nested `[HEADER]` details, and correlated `[IN]` traffic logs
+- Optimized `_scan_ports()` with deduplicated dual-protocol ports, prioritized TCP checks, and faster set-based lookups
+- Code cleanup, bug fixes, UI improvements, and performance optimizations
+
+---
+
+## [2.4.6] – 2026-12-07
 - Added PE `OriginalFilename` masquerading detection to the Scan Suspicious Activity module
 - Added token and privilege anomaly checks (`SeDebugPrivilege` and `SYSTEM` user-path execution)
 - Added signed-host DLL sideloading detection for unsigned System32-named DLLs

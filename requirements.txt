@@ -6,4 +6,3 @@ certifi>=2024.0.0
 psutil>=5.9.0
 cryptography>=42.0.0
 pywin32>=306; sys_platform == "win32"
-WMI>=1.5.1; sys_platform == "win32"

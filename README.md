@@ -39,7 +39,7 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 - Built-in Windows and network discovery auditing tools
 - Practical SSL interception and traffic flow analysis modules
 - Enhanced configuration checks and diagnostic summary
-- Structured and easy to export plain text (TXT) reports
+- Structured HTML and plain-text (TXT) report exports
 - User-friendly GUI with a Dark / Light mode toggle
 - More analytical capabilities with improved security insights
 
@@ -57,10 +57,10 @@ Our **[privacy](PRIVACY.md)** and **[security](SECURITY.md)** policies are detai
 - Remote access & endpoint security analysis
 - Credential integrity & password policies
 - Domain settings & user access
-- Sensitive data and paths exposure
+- Sensitive data and path exposure
 - Suspicious processes and connections
-- SSL interception analysis
-- Security event log inspection
+- SSL interception & traffic flow analysis
+- Security event log inspection 
 
 ➡️ See the full Checklist: [Security Checklist](SECURITY_CHECKLIST.md)
 
@@ -124,13 +124,13 @@ Switch between them directly from the toolbar.
 ## Getting Started – Windows Release
 
 ### 1️⃣ Download
-- #### [SecuditorLite_2.4.6.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.4.6/SecuditorLite_2.4.6.zip) (21.9 MB)
-- **SHA-256:** 5964893db54593476d8055aeacd1f254efe1285bd72d2cbb1b94a84d656f8292
+- #### [SecuditorLite_2.5.0.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.5.0/SecuditorLite_2.5.0.zip) (21.7 MB)
+- **SHA-256:** d6d5021e524beaab68543a29f2eb6550da461448ebb947ba57aa8b682d211886
 
 ### 2️⃣ Extract & Run
 - Unzip the file
 - Double-click **SecuditorLite.exe**
-- For all features to work it is recommended to "Run as administrator"
+- For all features to work, it is recommended to "Run as administrator"
 
 ### 3️⃣ Navigation
 - Standard mouse left and right clicks
@@ -141,6 +141,7 @@ Switch between them directly from the toolbar.
 - NAT Status (public IP & DNS)
 - LAN Discovery module
 - Wi-Fi Security Analyzer module
+- Advanced Ping utility module
 - Traffic Flow module
 - File Integrity Scanner module (Filescan)
 - Security Audit
@@ -183,7 +184,7 @@ If you encounter a SmartScreen warning:
 **Secuditor Lite** is intended solely for lawful and authorized use.
 You must obtain explicit permission from the network owner before scanning, auditing, or testing any systems.
 The author assumes no liability for misuse or for actions that violate applicable laws or organizational policies.
-Use responsibly and in compliance with your local governance.
+Use responsibly and in compliance with local laws and regulations.
 
 ---
 <br>
@@ -213,7 +214,6 @@ certifi>=2024.0.0
 psutil>=5.9.0
 cryptography>=42.0.0
 pywin32>=306; sys_platform == "win32"
-WMI>=1.5.1; sys_platform == "win32"
 ```
 
 ### Running from Source

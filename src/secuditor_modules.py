@@ -1,14 +1,13 @@
 # Secuditor Modules – Copyright (c) 2026 Menahem Levinski
 
 import requests, json, getpass, win32security, win32net, win32netcon
-import sys, re, os, subprocess, tempfile, warnings, textwrap
+import sys, re, os, subprocess, tempfile, textwrap
 import socket, platform, psutil, ipaddress
-import pythoncom, winreg, wmi, ctypes
+import pythoncom, winreg, ctypes
 import time, hashlib
 import ntsecuritycon as con
 
 from ctypes import wintypes
-from urllib3.exceptions import InsecureRequestWarning
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 
@@ -47,6 +46,8 @@ _domain_settings_cache = None
 _ntlm_policy_cache = None
 _password_policy_cache = None
 _windows_version_cache = None
+_shared_folders_cache = None
+_windows_env_cache = None
 
 run_all_clicked = False
 single_check = False
@@ -76,6 +77,8 @@ def clear_audit_caches():
     global _ntlm_policy_cache
     global _password_policy_cache
     global _windows_version_cache
+    global _shared_folders_cache
+    global _windows_env_cache
 
     _audit_winrm_cache = None
     _gateway_ip_cache = None
@@ -91,6 +94,8 @@ def clear_audit_caches():
     _ntlm_policy_cache = None
     _password_policy_cache = None
     _windows_version_cache = None
+    _shared_folders_cache = None
+    _windows_env_cache = None
 
 # ===== SHARED HELPERS =====
 
@@ -692,7 +697,7 @@ def get_domain_settings():
                 admins_group_name, _, _ = win32security.LookupAccountSid(None, admins_sid)
                 resume = 0
                 while True:
-                    members, total, resume = win32net.NetLocalGroupGetMembers(
+                    members, _, resume = win32net.NetLocalGroupGetMembers(
                         None, admins_group_name, 1, resume
                     )
                     for m in members:
@@ -712,7 +717,7 @@ def get_domain_settings():
 
             resume = 0
             while True:
-                users_page, total, resume = win32net.NetUserEnum(
+                users_page, _, resume = win32net.NetUserEnum(
                     None, 1, win32netcon.FILTER_NORMAL_ACCOUNT, resume
                 )
                 for u in users_page:
@@ -1051,11 +1056,111 @@ class HardwareReport:
 # ===== Network Settings =====
 class NetworkSettings:
 
+    @staticmethod
+    def _inspect_hosts_file():
+        """Read-only audit of %SystemRoot%\\System32\\drivers\\etc\\hosts for tampering or custom redirects."""
+        hosts_path = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"),
+            "System32", "drivers", "etc", "hosts",
+        )
+        if not os.path.isfile(hosts_path):
+            return ["Not Found"]
+
+        max_bytes = 512 * 1024
+        truncated = False
+        try:
+            file_size = os.path.getsize(hosts_path)
+            truncated = file_size > max_bytes
+            with open(hosts_path, "r", encoding="utf-8", errors="replace") as f:
+                raw_text = f.read(max_bytes)
+        except PermissionError:
+            return ["Access Denied"]
+        except OSError:
+            return ["Unavailable"]
+
+        default_local_names = {
+            "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback", "broadcasthost",
+        }
+        benign_local_names = {
+            "host.docker.internal", "gateway.docker.internal", "kubernetes.docker.internal",
+        }
+        sensitive_domains = (
+            "microsoft.com", "windowsupdate.com", "msftncsi.com", "windowsdefender",
+            "virustotal.com", "kaspersky", "malwarebytes", "crowdstrike", "sentinelone",
+            "bitdefender", "eset.com", "sophos", "symantec", "norton", "mcafee",
+            "avast", "avg.com", "secuditor.com", "github.com", "githubusercontent.com",
+        )
+
+        suspicious = []
+        custom_redirects = []
+        loopback_entries = []
+
+        for raw_line in raw_text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            ip_tok = parts[0].strip()
+            try:
+                ip_obj = ipaddress.ip_address(ip_tok.split("%", 1)[0])
+            except ValueError:
+                continue
+
+            is_loopback = ip_obj.is_loopback or ip_obj.is_unspecified
+            for host in parts[1:]:
+                h_low = host.strip().lower().rstrip(".")
+                if not h_low:
+                    continue
+                if (is_loopback and h_low in default_local_names) or h_low in benign_local_names:
+                    continue
+                h_labels = h_low.split(".")
+                is_sensitive = any(
+                    (sd == h_low or h_low.endswith("." + sd)) if "." in sd else (sd in h_labels)
+                    for sd in sensitive_domains
+                )
+                if is_sensitive:
+                    suspicious.append(f"{ip_tok} -> {host}")
+                elif not is_loopback:
+                    custom_redirects.append(f"{ip_tok} -> {host}")
+                else:
+                    loopback_entries.append(f"{ip_tok} -> {host}")
+
+        if not suspicious and not custom_redirects and not loopback_entries:
+            if truncated:
+                return [
+                    "Clean in first 512 KB (default entries only)",
+                    "(Large hosts file: inspected first 512 KB)",
+                ]
+            return ["Clean (default entries only)"]
+
+        findings = []
+        for entry in suspicious[:10]:
+            findings.append(f"[!] Suspicious redirect: {entry}")
+        if len(suspicious) > 10:
+            findings.append(f"[!] ... and {len(suspicious) - 10} more suspicious redirect(s)")
+
+        for entry in custom_redirects[:10]:
+            findings.append(f"Custom redirect: {entry}")
+        if len(custom_redirects) > 10:
+            findings.append(f"... and {len(custom_redirects) - 10} more custom redirect(s)")
+
+        if loopback_entries:
+            preview = ", ".join(loopback_entries[:3])
+            suffix = f" (e.g. {preview})" if preview else ""
+            findings.append(f"Loopback/sinkhole entries: {len(loopback_entries)}{suffix}")
+
+        if truncated:
+            findings.append("(Large hosts file: inspected first 512 KB)")
+
+        return findings
+
     def get_network_settings(self):
         """
         Get local IPs (IPv4 + IPv6), subnet masks, DNS servers,
         default gateways (IPv4 + IPv6), DHCP servers,
-        MAC addresses, external IP, and Wi-Fi adapter status.
+        MAC addresses, and hosts file audit.
         """
 
         network_info = {
@@ -1065,7 +1170,6 @@ class NetworkSettings:
             "DNS Servers": [],
             "DHCP Servers": [],
             "MAC Addresses": [],
-            "Wi-Fi": []
         }
 
         mac_pattern = re.compile(r"^([0-9A-F]{2}-){5}[0-9A-F]{2}$")
@@ -1201,88 +1305,11 @@ class NetworkSettings:
 
             # Flush last adapter IPs and MACs
             _flush_adapter()
-                            
-            # ---- Wi-Fi detection (resilient to Win11 24H2-26H2 Location Privacy blocks) ----
-            try:
-                ps_script = (
-                    "Get-NetAdapter -Physical | "
-                    "Where-Object {$_.InterfaceDescription -Match 'Wireless|Wi-Fi'} | "
-                    "Select-Object Name, Status | ConvertTo-Json"
-                )
-                adapters_json = _run_check_output(
-                    [_system_exe("powershell.exe"), "-NoProfile", "-Command", ps_script], shell=False
-                ).strip()
-
-                adapters = json.loads(adapters_json) if adapters_json else []
-                if isinstance(adapters, dict):
-                    adapters = [adapters]
-                elif not isinstance(adapters, list):
-                    adapters = []
-
-                ssid_interfaces = {}
-                wlan_unavailable_reason = None
-                try:
-                    ssid_output = _run_check_output(
-                        ["netsh", "wlan", "show", "interfaces"],
-                        shell=False,
-                        stderr=subprocess.STDOUT,
-                    ).strip()
-                    lower_out = ssid_output.lower()
-                    if "location permission" in lower_out or "access is denied" in lower_out:
-                        wlan_unavailable_reason = "Location permission required"
-                    else:
-                        current_name = None
-                        for line in ssid_output.splitlines():
-                            line = line.strip()
-                            if line.startswith("Name") and ":" in line:
-                                current_name = line.split(":", 1)[1].strip()
-                                ssid_interfaces[current_name] = "Not Connected"
-                            elif line.startswith("SSID") and ":" in line and current_name:
-                                ssid_value = line.split(":", 1)[1].strip()
-                                if ssid_value:
-                                    ssid_interfaces[current_name] = ssid_value
-                except subprocess.CalledProcessError as exc:
-                    err_text = str(getattr(exc, "output", "") or exc).lower()
-                    if "location permission" in err_text or "access is denied" in err_text or "error 5" in err_text:
-                        wlan_unavailable_reason = "Location permission required"
-                    else:
-                        wlan_unavailable_reason = "SSID unavailable"
-                except Exception:
-                    wlan_unavailable_reason = "SSID unavailable"
-
-                for adapter in adapters:
-                    if not isinstance(adapter, dict):
-                        continue
-                    name = adapter.get("Name")
-                    status = str(adapter.get("Status") or "Unknown")
-                    if not name:
-                        continue
-                    adapter_str = f"{name} ({status})"
-
-                    if status.lower() == "up":
-                        if wlan_unavailable_reason:
-                            adapter_str += f" - Up (SSID unavailable: {wlan_unavailable_reason})"
-                        else:
-                            ssid = ssid_interfaces.get(name, "Not Connected")
-                            if ssid != "Not Connected":
-                                adapter_str += f" - Connected ({ssid})"
-                            else:
-                                adapter_str += " - Not Connected"
-                    elif status.lower() == "disabled":
-                        adapter_str += " - Disabled"
-                    else:
-                        adapter_str += " - Not Connected"
-
-                    network_info["Wi-Fi"].append(adapter_str)
-
-                if not network_info["Wi-Fi"]:
-                    network_info["Wi-Fi"].append("No adapters detected")
-
-            except Exception:
-                network_info["Wi-Fi"].append("No adapters detected")
 
         except Exception:
             pass
+
+        network_info["Hosts File"] = self._inspect_hosts_file()
 
         # ---- Formatting unchanged ----
         report = [""]
@@ -1293,7 +1320,7 @@ class NetworkSettings:
             "Default Gateways",
             "DHCP Servers",
             "DNS Servers",
-            "Wi-Fi"
+            "Hosts File",
         ]
         
         for i, key in enumerate(keys_order):
@@ -1343,11 +1370,22 @@ class SharedFolders:
                     object_types.add(win32security.ACCESS_DENIED_OBJECT_ACE_TYPE)
                 inherit_only_flag = getattr(win32security, "INHERIT_ONLY_ACE", 0x8)
 
-                denied_sids = set()
+                denied_masks = {}
                 GENERIC_ALL = 0x10000000
                 GENERIC_EXECUTE = 0x20000000
                 GENERIC_WRITE = 0x40000000
                 GENERIC_READ = 0x80000000
+
+                def _expand_file_mask(m):
+                    if m & GENERIC_ALL:
+                        m |= con.FILE_ALL_ACCESS | GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE
+                    if m & GENERIC_READ:
+                        m |= con.FILE_GENERIC_READ
+                    if m & GENERIC_WRITE:
+                        m |= con.FILE_GENERIC_WRITE
+                    if m & GENERIC_EXECUTE:
+                        m |= con.FILE_GENERIC_EXECUTE
+                    return m
 
                 for i in range(dacl.GetAceCount()):
                     try:
@@ -1366,7 +1404,7 @@ class SharedFolders:
                         continue
 
                     if ace_type in deny_types:
-                        denied_sids.add(sid_str)
+                        denied_masks[sid_str] = denied_masks.get(sid_str, 0) | _expand_file_mask(access_mask)
                         if sid_str != "S-1-5-18":
                             perms.append(f"{account}: Denied")
                         continue
@@ -1375,8 +1413,9 @@ class SharedFolders:
                     if sid_str == "S-1-5-18":
                         continue
 
-                    # Check for Everyone (S-1-1-0) / Anonymous Logon (S-1-5-7) unless explicitly denied earlier
-                    if sid_str in ("S-1-1-0", "S-1-5-7") and sid_str not in denied_sids:
+                    # Check for Everyone (S-1-1-0) / Anonymous Logon (S-1-5-7) unless all allowed rights were denied earlier
+                    effective_mask = _expand_file_mask(access_mask) & ~denied_masks.get(sid_str, 0)
+                    if sid_str in ("S-1-1-0", "S-1-5-7") and effective_mask:
                         everyone_detected = True
 
                     rights = []
@@ -1429,12 +1468,12 @@ class SharedFolders:
         path = str(share.get("Path") or "N/A")
         unc = _short(f"\\\\{hostname}\\{name}", 28)
         path_short = _short(path, 38)
-        is_admin_share = name.endswith("$")
+        is_admin_share = bool(share["IsAdmin"]) if "IsAdmin" in share else name.endswith("$")
         perms = share.get("Permissions") or []
         acl_unreadable = not perms or all(str(p).strip().startswith("(") for p in perms)
         pad = " " * 20
 
-        lines = ["Illustration:"]
+        lines = ["Diagram:"]
         if is_admin_share:
             lines.append(f"  [ Network / SMB ] ===( Admin Share )===> [ {unc} ]")
             lines.append(f"{pad}└─ Local Path: {path_short} | Admin-only default share")
@@ -1449,20 +1488,29 @@ class SharedFolders:
             lines.append(f"{pad}└─ Local Path: {path_short} | Restricted ACL")
         return "\n".join(lines)
 
-    # --- Get shared folders with Everyone check ---
-    def get_shared_folders(self):
-        output = [""]
-        shares_data = []
+    # --- Collect shared folders via WMI with module-level audit caching ---
+    def _collect_shared_folders_data(self):
+        global _shared_folders_cache
         com_initialized = False
 
         def _collect_shares():
             import win32com.client
             collected = []
             svc = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
-            for s in svc.ExecQuery("SELECT Name, Path, Description FROM Win32_Share"):
+            for s in svc.ExecQuery("SELECT Name, Path, Description, Type FROM Win32_Share"):
                 name = str(getattr(s, "Name", "") or "")
                 if name.upper() in ("ADMIN$", "IPC$"):
                     continue
+
+                raw_type = getattr(s, "Type", 0)
+                try:
+                    stype = int(raw_type) & 0xFFFFFFFF if raw_type is not None else 0
+                except (TypeError, ValueError):
+                    stype = 0
+                # Filter to disk shares only (base type 0); skip Print Queue (1), Device (2), IPC (3)
+                if (stype & 0x0FFFFFFF) != 0:
+                    continue
+                is_admin = bool(stype & 0x80000000)
 
                 path = str(getattr(s, "Path", "") or "")
                 desc = str(getattr(s, "Description", "") or "")
@@ -1477,7 +1525,8 @@ class SharedFolders:
                     "Path": path,
                     "Description": desc or "None",
                     "Permissions": permissions,
-                    "Everyone": everyone_flag
+                    "Everyone": everyone_flag,
+                    "IsAdmin": is_admin,
                 })
             return collected
 
@@ -1491,10 +1540,8 @@ class SharedFolders:
                     raise
 
             shares_data = _collect_shares()
-
-        except Exception as e:
-            output.append(f"Error: {e}")
-            return "\n".join(output)
+            _shared_folders_cache = shares_data
+            return shares_data
         finally:
             try:
                 import gc
@@ -1507,6 +1554,49 @@ class SharedFolders:
                 except Exception:
                     pass
 
+    def get_shared_folders_status(self):
+        """Return summary posture for Network Shares: Exposed / Hardened / Default / Disabled / Unknown."""
+        global _shared_folders_cache
+        if _shared_folders_cache is not None and not run_all_clicked and not single_check:
+            shares_data = _shared_folders_cache
+        else:
+            try:
+                shares_data = self._collect_shared_folders_data()
+            except Exception:
+                return "Unknown"
+
+        if shares_data is None:
+            return "Unknown"
+        if not shares_data:
+            return "Disabled"
+
+        custom_shares = [
+            s for s in shares_data
+            if not (bool(s["IsAdmin"]) if "IsAdmin" in s else str(s.get("Name") or "").endswith("$"))
+        ]
+        if not custom_shares:
+            return "Default"
+
+        if any(s.get("Everyone") for s in custom_shares):
+            return "Exposed"
+
+        # Avoid a false Pass if any custom share ACL was unreadable (e.g. non-admin Access Denied)
+        for s in custom_shares:
+            perms = s.get("Permissions") or []
+            if not perms or all(str(p).strip().startswith("(") for p in perms):
+                return "Unknown"
+
+        return "Hardened"
+
+    # --- Get shared folders with Everyone check ---
+    def get_shared_folders(self):
+        output = [""]
+        try:
+            shares_data = self._collect_shared_folders_data()
+        except Exception as e:
+            output.append(f"Error: {e}")
+            return "\n".join(output)
+
         hostname = socket.gethostname() or "This Host"
         if not shares_data:
             output.append("No shared folders found.")
@@ -1518,7 +1608,8 @@ class SharedFolders:
                 output.append("Permissions:")
                 for perm in share["Permissions"]:
                     output.append(f"  {perm}")
-                if share["Everyone"] and not str(share["Name"]).endswith("$"):
+                is_admin_share = bool(share["IsAdmin"]) if "IsAdmin" in share else str(share["Name"]).endswith("$")
+                if share["Everyone"] and not is_admin_share:
                     output.append("⚠️ Warning: Folder accessible by Everyone!")
 
                 output.append("")
@@ -1637,8 +1728,8 @@ class GatewayDiscovery:
             output = _run_check_output(["arp", "-a"], shell=False)
 
             for line in output.splitlines():
-
-                if ip_key in line:
+                parts = line.split()
+                if parts and parts[0] == ip_key:
 
                     mac_match = re.search(
                         r"([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}",
@@ -1719,9 +1810,10 @@ class GatewayDiscovery:
             try:
                 with requests.Session() as session:
                     session.trust_env = False
+                    host_fmt = f"[{ip}]" if ":" in str(ip) else ip
 
                     response = session.get(
-                        f"http://{ip}/",
+                        f"http://{host_fmt}/",
                         timeout=(0.7, 1.5),
                         allow_redirects=False,
                         stream=True
@@ -1793,7 +1885,7 @@ class GatewayDiscovery:
             if not gateway_ip:
                 return "IPv6 Only / Unavailable"
 
-            for interface, addrs in psutil.net_if_addrs().items():
+            for _, addrs in psutil.net_if_addrs().items():
 
                 for addr in addrs:
 
@@ -2241,21 +2333,17 @@ class GatewayDiscovery:
                         local_ips.append(ip)
 
             # --- Get external IP ---
-            try:
-                external_ip = requests.get('https://api.ipify.org', timeout=5).text.strip()
-            except Exception:
-                external_ip = "Unavailable"
+            external_ip = self.get_external_ip()
 
             # --- NAT Detection ---
             if not local_ips or external_ip == "Unavailable":
                 _nat_cache = "Unable to determine"
                 return _nat_cache
 
-            local_ip = local_ips[0]
-            if local_ip != external_ip:
-                _nat_cache = "Detected"
+            if external_ip in local_ips:
+                _nat_cache = "Not Detected"
             else:
-                _nat_cache = "NoDetect"
+                _nat_cache = "Detected"
             return _nat_cache
 
         except Exception:
@@ -2263,9 +2351,13 @@ class GatewayDiscovery:
             return _nat_cache
 
     def get_external_ip(self):
-        """Discover external/public IP."""
+        """Discover external/public IP (strictly validating HTTP 200 + IP literal)."""
         try:
-            return requests.get("https://api.ipify.org", timeout=5).text.strip()
+            resp = requests.get("https://api.ipify.org", timeout=5)
+            if resp.status_code != 200:
+                return "Unavailable"
+            candidate = resp.text.strip()
+            return candidate if is_valid_ip(candidate) else "Unavailable"
         except Exception:
             return "Unavailable"
 
@@ -2277,7 +2369,7 @@ class GatewayDiscovery:
             return s if len(s) <= max_len else s[: max(1, max_len - 3)].rstrip() + "..."
 
         gw_ip = str(result.get("IP") or "").strip()
-        lines = ["Illustration:"]
+        lines = ["Diagram:"]
 
         if not gw_ip or gw_ip in ("Not Found", "Unavailable", "Unknown"):
             lines.append("  [ This Host ] --- X ( No Default Gateway ) ---> [ Internet ]")
@@ -2373,7 +2465,7 @@ class GatewayDiscovery:
 
             mac = self.get_mac_from_arp(gw_ip)
             result["MAC"] = mac if mac else "Unknown"
-            result["Vendor"] = self.lookup_vendor(mac)
+            result["Vendor"] = self.lookup_vendor(mac, device_ip=gw_ip)
             result["NAT"] = self.detect_nat()
             result["Management Ports"] = self.detect_management_ports(gw_ip)
             result["Network CIDR"] = self.get_network_cidr()
@@ -2871,7 +2963,7 @@ class SecuritySettings:
                         vals.add(int(s))
                 if vals & {1, 3, 6, 7}:
                     return "Enabled"
-                if vals:
+                if vals & {2, 4, 5, 8}:
                     return "Disabled"
             except Exception:
                 pass
@@ -3055,6 +3147,225 @@ class SecuritySettings:
             return "Off"
         except Exception:
             return "Unknown"
+
+    _FW_HIGH_RISK_PUBLIC_PORTS = frozenset({
+        21, 22, 23, 135, 139, 445, 1433, 3306, 3389, 5432, 5900, 5985, 5986,
+    })
+    _FW_RISKY_LOLBINS = frozenset({
+        "powershell.exe", "pwsh.exe", "cmd.exe", "mshta.exe",
+        "wscript.exe", "cscript.exe", "rundll32.exe", "regsvr32.exe",
+        "certutil.exe", "nc.exe", "ncat.exe",
+    })
+
+    @classmethod
+    def _parse_firewall_rule_findings(cls, rule_entries, enabled_profiles):
+        """Evaluate raw Windows Firewall registry rule strings for high-confidence inbound exposures."""
+        findings = []
+        seen = set()
+
+        for val_name, raw_val in rule_entries:
+            if not isinstance(raw_val, str) or "|" not in raw_val:
+                continue
+            fields = {}
+            for part in raw_val.split("|"):
+                if "=" in part:
+                    fk, fv = part.split("=", 1)
+                    fields.setdefault(fk, []).append(fv)
+
+            if (fields.get("Action") or [""])[0].strip().lower() != "allow":
+                continue
+            if (fields.get("Active") or ["true"])[0].strip().lower() != "true":
+                continue
+            if (fields.get("Dir") or [""])[0].strip().lower() != "in":
+                continue
+
+            # Skip IPsec-authenticated rules
+            sec = (fields.get("Security") or fields.get("Auth") or [""])[0].strip().lower()
+            if sec in ("authenticate", "authenc", "authdynenc", "authnoencap"):
+                continue
+
+            # Resolve active profiles for this rule
+            raw_profs = fields.get("Profile") or []
+            if not raw_profs:
+                rule_profs = {"Domain", "Private", "Public"}
+            else:
+                rule_profs = set()
+                for rp in raw_profs:
+                    rpl = rp.strip().lower()
+                    if rpl == "domain":
+                        rule_profs.add("Domain")
+                    elif rpl == "private":
+                        rule_profs.add("Private")
+                    elif rpl == "public":
+                        rule_profs.add("Public")
+            active_profs = rule_profs & enabled_profiles
+            if not active_profs:
+                continue
+
+            # Require unrestricted remote address (Any / * / 0.0.0.0/0 / ::/0 / Internet) across RA4/RA6/RA42/RA62
+            ra_vals = []
+            for ra_key in ("RA4", "RA6", "RA42", "RA62"):
+                ra_vals.extend(x.strip() for x in (fields.get(ra_key) or []) if x.strip())
+            any_remote = (not ra_vals) or any(
+                x.lower() in (
+                    "*", "any", "0.0.0.0/0", "0.0.0.0/0.0.0.0",
+                    "0.0.0.0-255.255.255.255", "::/0", "internet",
+                )
+                for x in ra_vals
+            )
+            if not any_remote:
+                continue
+
+            proto = [x.strip() for x in (fields.get("Protocol") or []) if x.strip()]
+            lport = []
+            for fk, fvals in fields.items():
+                if fk == "LPort" or fk.startswith("LPort2_"):
+                    lport.extend(x.strip() for x in fvals if x.strip())
+            app = (fields.get("App") or [""])[0].strip()
+            svc = (fields.get("Svc") or [""])[0].strip()
+            pkg = (fields.get("AppPkgId") or [""])[0].strip()
+
+            any_proto = (not proto) or any(x.lower() in ("*", "any") for x in proto)
+            any_lport = (not lport) or any(x.lower() in ("*", "any") for x in lport)
+            any_app = (not app) and (not svc) and (not pkg)
+
+            rule_name = (fields.get("Name") or [val_name])[0].strip() or val_name
+            if rule_name.startswith("@") and val_name and not val_name.startswith("{"):
+                rule_name = val_name
+            prof_str = ", ".join(p for p in ("Domain", "Private", "Public") if p in active_profs)
+
+            finding = None
+
+            # 1. Inbound Any-Any / Blanket Port Allow (unscoped by App/Svc/AppPkgId)
+            if any_app:
+                if any_proto and any_lport:
+                    finding = ("Any-Any Rule", f"{rule_name} [All Protocols/Ports | {prof_str}]")
+                elif any_lport and any(x in ("6", "17") for x in proto):
+                    p_lbl = "/".join("TCP" if x == "6" else "UDP" for x in proto if x in ("6", "17"))
+                    finding = ("Any-Port Rule", f"{rule_name} [{p_lbl} All Ports | {prof_str}]")
+                elif lport:
+                    wide_range = None
+                    for lp in lport:
+                        if "-" in lp:
+                            a, b = lp.split("-", 1)
+                            if a.isdigit() and b.isdigit() and (int(b) - int(a) >= 1000):
+                                wide_range = lp
+                                break
+                    if wide_range:
+                        finding = ("Wide Port Range", f"{rule_name} [Ports {wide_range} | {prof_str}]")
+
+            # 2. LOLBin Inbound Allow from Any Remote IP
+            if finding is None and app:
+                base = app.lower().rsplit("\\", 1)[-1]
+                if base in cls._FW_RISKY_LOLBINS:
+                    port_desc = ",".join(lport[:4]) if lport else "Any Port"
+                    finding = ("LOLBin Inbound", f"{rule_name} [{base} ({port_desc}) | {prof_str}]")
+
+            # 3. High-Risk Admin / DB Ports Exposed on Public Profile to Any Remote IP
+            if finding is None and "Public" in active_profs and lport:
+                matched_ports = set()
+                for lp in lport:
+                    if lp.isdigit():
+                        pnum = int(lp)
+                        if pnum in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                            matched_ports.add(pnum)
+                    elif "-" in lp:
+                        a, b = lp.split("-", 1)
+                        if a.isdigit() and b.isdigit():
+                            lo, hi = int(a), int(b)
+                            for rp in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                                if lo <= rp <= hi:
+                                    matched_ports.add(rp)
+                if matched_ports:
+                    ports_str = ",".join(str(p) for p in sorted(matched_ports)[:5])
+                    finding = ("Public Risky Port", f"{rule_name} [Port {ports_str} | Public]")
+
+            if finding is not None and finding not in seen:
+                seen.add(finding)
+                findings.append(finding)
+
+        return findings
+
+    @classmethod
+    def get_windows_firewall_weak_rules(cls):
+        """
+        Read-only registry audit for Windows Firewall inbound exposures:
+          1. Enabled profile with DefaultInboundAction = Allow (0)
+          2. Unscoped Inbound Any-Any / All-Port / Wide-Range Allow rules
+          3. High-risk admin/DB ports allowed inbound on Public profile from Any IP
+          4. LOLBin executables allowed inbound from Any IP
+        Returns a list of (category, detail) tuples (empty when clean or mpssvc is off).
+        """
+        try:
+            svc_out = _run(["sc", "query", "mpssvc"]).upper()
+            if "STOPPED" in svc_out or "STOP_PENDING" in svc_out:
+                return []
+
+            gpo_base = r"SOFTWARE\Policies\Microsoft\WindowsFirewall"
+            loc_base = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
+            profile_keys = {
+                "Domain": "DomainProfile",
+                "Private": "StandardProfile",
+                "Public": "PublicProfile",
+            }
+
+            enabled_profiles = set()
+            findings = []
+
+            with winreg.ConnectRegistry(None, winreg.HKEY_LOCAL_MACHINE) as hklm:
+                for prof_name, subkey in profile_keys.items():
+                    enabled = None
+                    default_in = None
+                    for base_path in (gpo_base, loc_base):
+                        key_path = f"{base_path}\\{subkey}"
+                        try:
+                            with winreg.OpenKey(hklm, key_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                                if enabled is None:
+                                    try:
+                                        v, _ = winreg.QueryValueEx(key, "EnableFirewall")
+                                        enabled = bool(int(v))
+                                    except (FileNotFoundError, TypeError, ValueError):
+                                        pass
+                                if default_in is None:
+                                    try:
+                                        v, _ = winreg.QueryValueEx(key, "DefaultInboundAction")
+                                        default_in = int(v)
+                                    except (FileNotFoundError, TypeError, ValueError):
+                                        pass
+                        except OSError:
+                            continue
+
+                    is_on = True if enabled is None else enabled
+                    if is_on:
+                        enabled_profiles.add(prof_name)
+                        if default_in == 0:
+                            findings.append(
+                                ("Default Inbound", f"{prof_name} profile allows all inbound traffic by default")
+                            )
+
+                if not enabled_profiles:
+                    return []
+
+                rule_entries = []
+                for rules_path in (f"{gpo_base}\\FirewallRules", f"{loc_base}\\FirewallRules"):
+                    try:
+                        with winreg.OpenKey(hklm, rules_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as rk:
+                            idx = 0
+                            while True:
+                                try:
+                                    vname, vval, _ = winreg.EnumValue(rk, idx)
+                                    idx += 1
+                                    if isinstance(vval, str):
+                                        rule_entries.append((vname, vval))
+                                except OSError:
+                                    break
+                    except OSError:
+                        continue
+
+            findings.extend(cls._parse_firewall_rule_findings(rule_entries, enabled_profiles))
+            return findings
+        except Exception:
+            return []
 
     @staticmethod
     def _parse_sc2_products(entries):
@@ -3286,9 +3597,12 @@ class SecuritySettings:
             "Auto Screen Lock": "Unknown",
             "Office Macro Policy": "Unknown",
             "Defender ASR Rules": "Unknown",
+            "Defender Exclusions": "Unknown",
             "UAC Elevation": "Unknown",
             "Core Isolation": "Unknown",
             "PowerShell Scripts": "Unknown",
+            "PowerShell Hardening": "Unknown",
+            "Application Control": "Unknown",
             "Anonymous Access": "Unknown",
             "Data Execution Prevention": "Unknown",
             "Encrypted File System": "Unknown",
@@ -3300,6 +3614,7 @@ class SecuritySettings:
         }
 
         # --- Windows Defender ---
+        mp_data = {}
         try:
             output = subprocess.check_output(
                 [
@@ -3307,7 +3622,7 @@ class SecuritySettings:
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled | ConvertTo-Json -Compress",
+                    "Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,IsTamperProtected | ConvertTo-Json -Compress",
                 ],
                 shell=False, text=True, encoding="utf-8", errors="replace",
                 timeout=10,
@@ -3315,8 +3630,9 @@ class SecuritySettings:
                 creationflags=_CREATE_NO_WINDOW,
                 startupinfo=_STARTUPINFO,
             ).strip()
-            mp_data = json.loads(output) if output else {}
-            if isinstance(mp_data, dict) and mp_data:
+            parsed_mp = json.loads(output) if output else {}
+            if isinstance(parsed_mp, dict) and parsed_mp:
+                mp_data = parsed_mp
                 defender_active = (
                     mp_data.get("AMServiceEnabled") is True
                     and mp_data.get("AntivirusEnabled") is True
@@ -3411,12 +3727,24 @@ class SecuritySettings:
                     active_3p_fw = None
 
             if active_3p_fw:
-                result["Host-based Firewall"] = f"{active_3p_fw} (On)"
+                fw_controller = active_3p_fw
+                fw_status = "On"
             else:
                 fw_info = self.firewall_managed_by_safe()
-                controller = fw_info["product_name"] if fw_info["managed"] else "Windows Firewall"
-                status = self.get_windows_firewall_state()
-                result["Host-based Firewall"] = f"{controller} ({status})" if status != "Unknown" else "Unknown"
+                fw_controller = fw_info["product_name"] if fw_info["managed"] else "Windows Firewall"
+                fw_status = self.get_windows_firewall_state()
+
+            if not active_3p_fw and fw_status in ("On", "Partially"):
+                weak_rules = self.get_windows_firewall_weak_rules()
+                if weak_rules:
+                    result["Host-based Firewall"] = f"{fw_controller} ({fw_status} (Weak Rules))"
+                    result["_fw_weak_rules"] = weak_rules
+                else:
+                    result["Host-based Firewall"] = f"{fw_controller} ({fw_status})"
+            elif fw_status != "Unknown":
+                result["Host-based Firewall"] = f"{fw_controller} ({fw_status})"
+            else:
+                result["Host-based Firewall"] = "Unknown"
 
         except Exception:
             result["Host-based Firewall"] = "Unknown"
@@ -3699,6 +4027,101 @@ class SecuritySettings:
 
         except Exception:
             result["Defender ASR Rules"] = "Unknown"
+
+        # --- Defender Exclusions (Broad / High-Risk Summary) ---
+        try:
+            excl_paths = set()
+            excl_exts = set()
+            excl_procs = set()
+            perm_denied = False
+            readable_any = False
+
+            for root_base in (
+                r"SOFTWARE\Microsoft\Windows Defender\Exclusions",
+                r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
+            ):
+                for sub_name, bucket in (
+                    ("Paths", excl_paths),
+                    ("Extensions", excl_exts),
+                    ("Processes", excl_procs),
+                ):
+                    try:
+                        with winreg.OpenKey(
+                            winreg.HKEY_LOCAL_MACHINE,
+                            f"{root_base}\\{sub_name}",
+                            0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+                        ) as k:
+                            readable_any = True
+                            idx = 0
+                            while True:
+                                try:
+                                    vname, _, _ = winreg.EnumValue(k, idx)
+                                    idx += 1
+                                    if isinstance(vname, str) and vname.strip():
+                                        bucket.add(vname.strip())
+                                except OSError:
+                                    break
+                    except PermissionError:
+                        perm_denied = True
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        continue
+
+            if perm_denied and not readable_any:
+                result["Defender Exclusions"] = "Admin Required (Exclusions restricted to Administrators)"
+            else:
+                broad_path_exact = {
+                    "*", "c:", "c:\\", "d:", "d:\\", "e:", "e:\\",
+                    "c:\\users", "c:\\programdata", "c:\\windows", "c:\\temp",
+                    "%temp%", "%tmp%", "%appdata%", "%localappdata%", "%userprofile%", "%systemdrive%",
+                }
+                broad_path_markers = ("\\appdata", "\\temp", "\\downloads", "\\desktop", "\\users\\public")
+                risky_exts = {
+                    "exe", "dll", "ps1", "bat", "cmd", "vbs", "js", "jse", "msi", "scr", "hta", "com", "pif", "jar", "sys",
+                }
+                risky_procs = {
+                    "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+                    "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+                }
+
+                risky_hits = []
+                for p in sorted(excl_paths):
+                    p_low = p.lower().rstrip("\\")
+                    if (
+                        p.lower() in broad_path_exact
+                        or p_low in broad_path_exact
+                        or (len(p_low) == 2 and p_low[1] == ":")
+                        or any(m in p_low for m in broad_path_markers)
+                    ):
+                        risky_hits.append(p)
+                for e in sorted(excl_exts):
+                    e_clean = e.lower().lstrip("*.")
+                    if e_clean in risky_exts:
+                        risky_hits.append(f".{e_clean}")
+                for pr in sorted(excl_procs):
+                    pr_base = os.path.basename(pr).lower()
+                    if pr_base in risky_procs:
+                        risky_hits.append(pr_base)
+
+                total_excl = len(excl_paths) + len(excl_exts) + len(excl_procs)
+                denied_note = "; local exclusions access denied" if perm_denied else ""
+                if risky_hits:
+                    sample = ", ".join(risky_hits[:3])
+                    more = f" +{len(risky_hits) - 3} more" if len(risky_hits) > 3 else ""
+                    result["Defender Exclusions"] = f"High Risk ({total_excl} total; risky: {sample}{more}{denied_note})"
+                elif total_excl > 0:
+                    result["Defender Exclusions"] = (
+                        f"Configured ({total_excl} total: {len(excl_paths)} paths, "
+                        f"{len(excl_exts)} ext, {len(excl_procs)} proc{denied_note})"
+                    )
+                elif perm_denied:
+                    result["Defender Exclusions"] = "Admin Required (Exclusions restricted to Administrators)"
+                else:
+                    result["Defender Exclusions"] = "None (0 exclusions configured)"
+        except Exception:
+            result["Defender Exclusions"] = "Unknown"
         
         # --- UAC ---
         try:
@@ -3768,7 +4191,8 @@ class SecuritySettings:
             ps_script = (
                 "$dg = Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGuard "
                 "-ClassName Win32_DeviceGuard -ErrorAction Stop; "
-                "if ($dg.SecurityServicesRunning -contains 2) {'Enabled'} "
+                "if ($null -eq $dg) {'Unsupported'} "
+                "elseif ($dg.SecurityServicesRunning -contains 2) {'Enabled'} "
                 "elseif ($null -ne $dg.AvailableSecurityProperties -and ($dg.AvailableSecurityProperties -notcontains 1)) {'Unsupported'} "
                 "else {'Disabled'}"
             )
@@ -3903,6 +4327,163 @@ class SecuritySettings:
         except Exception:
             result["PowerShell Scripts"] = "Unknown"
 
+        # --- PowerShell Hardening (PSv2 Downgrade, Script Block / Module Logging, Transcription) ---
+        try:
+            def _ps_policy_enabled(subkey, val_name):
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE, subkey, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+                    ) as k:
+                        v, _ = winreg.QueryValueEx(k, val_name)
+                        return int(v) == 1
+                except Exception:
+                    return False
+
+            # PowerShell v2 requires both the v1/2.0 engine entry AND .NET 2.0 runtime present
+            psv2_engine = False
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\PowerShell\1\PowerShellEngine",
+                    0,
+                    winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+                ) as k:
+                    ver_str, _ = winreg.QueryValueEx(k, "PowerShellVersion")
+                    psv2_engine = str(ver_str or "").strip().startswith("2.")
+            except Exception:
+                psv2_engine = False
+
+            net2_present = False
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\NET Framework Setup\NDP\v2.0.50727",
+                    0,
+                    winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+                ) as k:
+                    inst_val, _ = winreg.QueryValueEx(k, "Install")
+                    net2_present = int(inst_val) == 1
+            except Exception:
+                pass
+            if not net2_present:
+                sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+                net2_present = any(
+                    os.path.isfile(os.path.join(sys_root, "Microsoft.NET", arch, "v2.0.50727", "mscorlib.dll"))
+                    for arch in ("Framework64", "Framework")
+                )
+
+            psv2_installed = psv2_engine and net2_present
+            sbl_on = _ps_policy_enabled(
+                r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging",
+                "EnableScriptBlockLogging",
+            )
+            mod_on = _ps_policy_enabled(
+                r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging",
+                "EnableModuleLogging",
+            )
+            tr_on = _ps_policy_enabled(
+                r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription",
+                "EnableTranscripting",
+            )
+
+            ps_details = (
+                f"PSv2: {'Installed' if psv2_installed else 'Absent'}, "
+                f"ScriptBlock: {'On' if sbl_on else 'Off'}, "
+                f"Module: {'On' if mod_on else 'Off'}, "
+                f"Transcript: {'On' if tr_on else 'Off'}"
+            )
+            if psv2_installed:
+                result["PowerShell Hardening"] = f"Downgrade Risk ({ps_details})"
+            elif sbl_on or mod_on or tr_on:
+                result["PowerShell Hardening"] = f"Hardened ({ps_details})"
+            else:
+                result["PowerShell Hardening"] = f"Default ({ps_details})"
+        except Exception:
+            result["PowerShell Hardening"] = "Unknown"
+
+        # --- Application Control (WDAC / AppLocker) ---
+        try:
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            ci_root = os.path.join(sys_root, "System32", "CodeIntegrity")
+            si_policy = os.path.isfile(os.path.join(ci_root, "SiPolicy.p7b"))
+            active_cip_dir = os.path.join(ci_root, "CiPolicies", "Active")
+            cip_count = 0
+            if os.path.isdir(active_cip_dir):
+                try:
+                    cip_count = sum(
+                        1 for fn in os.listdir(active_cip_dir)
+                        if fn.lower().endswith(".cip") and os.path.isfile(os.path.join(active_cip_dir, fn))
+                    )
+                except OSError:
+                    cip_count = 0
+            wdac_active = si_policy or cip_count > 0
+            if si_policy and cip_count > 0:
+                wdac_label = f"Active ({cip_count + 1} policies)"
+            elif cip_count > 0:
+                wdac_label = f"Active ({cip_count} polic{'y' if cip_count == 1 else 'ies'})"
+            elif si_policy:
+                wdac_label = "Active (SiPolicy)"
+            else:
+                wdac_label = "Not Configured"
+
+            al_enforced = 0
+            al_audit = 0
+            for coll in ("Exe", "Script", "Msi", "Dll", "Appx"):
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        rf"SOFTWARE\Policies\Microsoft\Windows\SrpV2\{coll}",
+                        0,
+                        winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+                    ) as k:
+                        sub_cnt, _, _ = winreg.QueryInfoKey(k)
+                        if sub_cnt == 0:
+                            continue
+                        try:
+                            mode_val, _ = winreg.QueryValueEx(k, "EnforcementMode")
+                            if int(mode_val) == 0:
+                                al_audit += 1
+                            else:
+                                al_enforced += 1
+                        except FileNotFoundError:
+                            # Windows AppLocker defaults collections with rules and absent EnforcementMode to Enforced
+                            al_enforced += 1
+                        except (ValueError, TypeError):
+                            al_audit += 1
+                except (FileNotFoundError, PermissionError, OSError):
+                    continue
+
+            appid_running = False
+            if al_enforced > 0 or al_audit > 0:
+                try:
+                    appid_running = psutil.win_service_get("AppIDSvc").status().lower() == "running"
+                except Exception:
+                    appid_running = False
+
+            if al_enforced > 0 or al_audit > 0:
+                if not appid_running:
+                    al_label = f"Configured ({al_enforced + al_audit} collections, AppIDSvc stopped)"
+                elif al_enforced > 0 and al_audit > 0:
+                    al_label = f"Enforced ({al_enforced}) / Audit ({al_audit})"
+                elif al_enforced > 0:
+                    al_label = f"Enforced ({al_enforced} collections)"
+                else:
+                    al_label = f"Audit ({al_audit} collections)"
+            else:
+                al_label = "Not Configured"
+
+            ac_details = f"WDAC: {wdac_label}, AppLocker: {al_label}"
+            if wdac_active or (al_enforced > 0 and appid_running):
+                result["Application Control"] = f"Enforced ({ac_details})"
+            elif al_audit > 0 and appid_running:
+                result["Application Control"] = f"Audit Only ({ac_details})"
+            elif al_enforced > 0 or al_audit > 0:
+                result["Application Control"] = f"Inactive ({ac_details})"
+            else:
+                result["Application Control"] = "Not Configured (No active WDAC or AppLocker policy)"
+        except Exception:
+            result["Application Control"] = "Unknown"
+
         # --- BitLocker ---
         result["BitLocker Drive Encryption"] = self.check_bitlocker()
 
@@ -3946,6 +4527,8 @@ class SecuritySettings:
                     return "Default"
                 elif autorun_value == 255:
                     return "Disabled"
+                elif autorun_value == 0:
+                    return "Enabled"
                 else:
                     return "Partially Disabled"
 
@@ -4008,7 +4591,7 @@ class SecuritySettings:
         if not isinstance(settings, dict) or not settings:
             return "\n    None Detected"
 
-        w_set, w_stat, w_det = 30, 24, 36
+        w_set, w_stat, w_det = 28, 26, 36
         gap = "    "
         total_w = w_set + len(gap) + w_stat + len(gap) + w_det  # 98 chars
         sep = " " + ("–" * total_w)
@@ -4019,11 +4602,69 @@ class SecuritySettings:
 
         state_tokens = {
             "active", "inactive", "on", "off", "partially",
+            "on (weak rules)", "partially (weak rules)",
             "enabled", "disabled", "unknown", "snoozed", "expired",
         }
 
+        ep_raw = settings.get("Endpoint Protection")
+        ep_items = ep_raw if isinstance(ep_raw, list) else ([ep_raw] if ep_raw else [])
+        has_active_av = any(
+            "(active)" in str(x).lower() or "(on)" in str(x).lower() or "(enabled)" in str(x).lower()
+            for x in ep_items
+        )
+
+        def _is_bad_sec_row(setting_key, st_text, det_text):
+            st_l = (st_text or "").strip().lower()
+            det_l = (det_text or "").strip().lower()
+            if setting_key == "Endpoint Protection":
+                return st_l in ("inactive", "off", "disabled", "expired", "snoozed", "not detected")
+            if setting_key == "Windows Defender":
+                return st_l == "inactive" and not has_active_av
+            if setting_key == "Host-based Firewall":
+                return st_l in ("off", "on (weak rules)", "partially (weak rules)")
+            if setting_key in (
+                "Data Execution Prevention",
+                "Auto Screen Lock",
+                "Core Isolation",
+                "BitLocker Drive Encryption",
+                "System Restore",
+                "UEFI Secure Boot",
+            ):
+                return st_l == "disabled"
+            if setting_key == "UAC Elevation":
+                return (
+                    st_l == "disabled"
+                    or "never notify" in st_l
+                    or "never notify" in det_l
+                    or "without prompting" in st_l
+                    or "potentially dangerous" in det_l
+                )
+            if setting_key == "Defender Exclusions":
+                return st_l == "high risk"
+            if setting_key == "Defender Protection":
+                return st_l in ("disabled", "degraded", "off", "inactive", "weak")
+            if setting_key == "PowerShell Scripts":
+                return st_l in ("unrestricted", "bypass")
+            if setting_key == "PowerShell Hardening":
+                return st_l == "downgrade risk"
+            if setting_key == "Office Macro Policy":
+                return (
+                    "enable all" in st_l
+                    or "all macros" in st_l
+                    or "unrestricted" in st_l
+                    or "enable all" in det_l
+                    or "all macros" in det_l
+                )
+            if setting_key == "USB AutoRun":
+                return st_l == "enabled"
+            if setting_key == "Anonymous Access":
+                return not st_l.startswith(("restricted", "unknown", "disabled", "n/a"))
+            return False
+
         rows = []
         for key, value in settings.items():
+            if str(key).startswith("_"):
+                continue
             items = value if isinstance(value, list) else [value]
 
             if not items:
@@ -4050,38 +4691,66 @@ class SecuritySettings:
                             else:
                                 status, details = left or "Unknown", "–"
                         else:
-                            status, details = entry or "Unknown", "–"
+                            if "(" in entry and ")" in entry:
+                                e_before, e_rem = entry.split("(", 1)
+                                e_inside = e_rem.rsplit(")", 1)[0].strip()
+                                status = e_before.strip() or "Unknown"
+                                details = e_inside or "–"
+                            else:
+                                status, details = entry or "Unknown", "–"
+                        if _is_bad_sec_row(key, status, details):
+                            status = f"[!] {status}"
                         rows.append((row_label, status, details))
                     continue
 
                 details = "–"
-                if "(" in item_str and ")" in item_str:
-                    before, remainder = item_str.split("(", 1)
-                    inside = remainder.rsplit(")", 1)[0].strip()
-                    before = before.strip()
-                    # Normalize "<Product> (Active/On/Inactive)" -> Status=State, Details=Product
-                    if (
-                        key in ("Windows Defender", "Endpoint Protection", "Host-based Firewall")
-                        and inside.lower() in state_tokens
-                    ):
-                        status = inside
-                        details = before or "–"
+                matched_product_state = False
+                if key in ("Windows Defender", "Endpoint Protection", "Host-based Firewall"):
+                    m_st = re.match(
+                        r"^(.*?)\s*\((On \(Weak Rules\)|Partially \(Weak Rules\)|Active|Inactive|On|Off|Partially|Enabled|Disabled|Unknown|Snoozed|Expired)\)\s*$",
+                        item_str,
+                        re.IGNORECASE,
+                    )
+                    if m_st:
+                        details = m_st.group(1).strip() or "–"
+                        status = m_st.group(2).strip()
+                        matched_product_state = True
+                if not matched_product_state:
+                    if "(" in item_str and ")" in item_str:
+                        before, remainder = item_str.split("(", 1)
+                        inside = remainder.rsplit(")", 1)[0].strip()
+                        before = before.strip()
+                        # Normalize "<Product> (Active/On/Inactive)" -> Status=State, Details=Product
+                        if (
+                            key in ("Windows Defender", "Endpoint Protection", "Host-based Firewall")
+                            and inside.lower() in state_tokens
+                        ):
+                            status = inside
+                            details = before or "–"
+                        else:
+                            status = before or "Unknown"
+                            details = inside or "–"
                     else:
-                        status = before or "Unknown"
-                        details = inside or "–"
-                else:
-                    status = item_str or "Unknown"
+                        status = item_str or "Unknown"
 
                 if key == "Windows Defender":
                     st_l = (status or "").lower()
                     if st_l == "active":
                         details = "Default Provider"
                     elif st_l == "inactive":
-                        details = "Alternative Provider"
+                        details = "Alternative Provider" if has_active_av else "No Active Protection"
                     else:
                         details = "–"
 
-                rows.append((label, status or "Unknown", details or "–"))
+                disp_status = f"[!] {status}" if _is_bad_sec_row(key, status, details) else (status or "Unknown")
+                rows.append((label, disp_status, details or "–"))
+
+                if key == "Host-based Firewall" and i == 0:
+                    weak_rules = settings.get("_fw_weak_rules") or []
+                    for cat, det in weak_rules[:10]:
+                        rows.append(("", cat, det))
+                    if len(weak_rules) > 10:
+                        rows.append(("", "More Weak Rules", f"+{len(weak_rules) - 10} additional risky rule(s)"))
 
         if not rows:
             return "\n    None Detected"
@@ -4352,8 +5021,10 @@ class RemoteAccessSettings:
                     return "Enabled, High Risk (HTTP listener on 5985)"
                 if is_windows_server():
                     return "Enabled, Moderate Risk (Server default HTTP 5985, encrypted)"
-                return "Enabled, High Risk (HTTP listener on 5985)"
+                return "Enabled, Moderate Risk (HTTP listener on 5985, encrypted)"
             if 5986 in ports:
+                if risk in ("High", "Critical"):
+                    return "Enabled, High Risk (HTTPS listener on 5986)"
                 return "Enabled, Moderate Risk (HTTPS listener on 5986)"
             return "Unknown"
 
@@ -5207,19 +5878,20 @@ class RemoteAccessSettings:
             output = _run_check_output(["ipconfig", "/all"], shell=False, timeout=10)
 
             result["NetBIOS"] = "Unknown"
+            seen_netbios = []
 
             for line in output.splitlines():
                 if "NetBIOS over Tcpip" in line:
                     status = line.split(":", 1)[-1].strip()
+                    if status:
+                        seen_netbios.append(status)
 
-                    if status.lower() == "enabled":
-                        result["NetBIOS"] = "Enabled, Legacy default"
-                    elif status.lower() == "disabled":
-                        result["NetBIOS"] = "Disabled"
-                    else:
-                        result["NetBIOS"] = status
-
-                    break
+            if any(s.lower() == "enabled" for s in seen_netbios):
+                result["NetBIOS"] = "Enabled, Legacy default"
+            elif any(s.lower() == "disabled" for s in seen_netbios):
+                result["NetBIOS"] = "Disabled"
+            elif seen_netbios:
+                result["NetBIOS"] = seen_netbios[0]
 
         except Exception:
             result["NetBIOS"] = "Unknown"
@@ -5731,6 +6403,17 @@ class RemoteAccessSettings:
                 status = val_str or "Unknown"
                 details = "–"
 
+            val_l = val_str.lower()
+            is_bad_remote = (
+                "high risk" in val_l
+                or "potentially dangerous" in val_l
+                or "potentially exposed" in val_l
+                or "exposure detected" in val_l
+                or (key == "Bluetooth" and val_l.startswith("enabled, moderate risk"))
+            )
+            if is_bad_remote:
+                status = f"[!] {status}"
+
             rows.append((key, status, details))
 
         if not rows:
@@ -5836,7 +6519,7 @@ class DomainSettings:
         prefix = f"   [ {user_label} ] ---> "
         pad = " " * len(prefix)
 
-        if "exposed" in ntlm_l or "weak" in ntlm_l:
+        if any(tok in ntlm_l for tok in ("critical", "warning", "exposed", "weak")):
             arrow = f"--! ( {edge_tag} ) !-->"
             ctrl_line = f"{pad}└─ Alert: NTLM {ntlm_status} | LAPS: {laps_status} | NTP: {ntp_status}"
         elif "strong" in ntlm_l:
@@ -5847,7 +6530,7 @@ class DomainSettings:
             ctrl_line = f"{pad}└─ LAPS: {laps_status} | NTLM: {ntlm_status} | NTP: {ntp_status}"
 
         return "\n".join([
-            " Illustration:",
+            " Diagram:",
             f"{prefix}[ {host_label} ] {arrow} [ {authority} ]",
             f"{pad}├─ Role: {role_short} | Accounts: {acct_summary}",
             ctrl_line,
@@ -5922,6 +6605,18 @@ class DomainSettings:
             ntp_status, ntp_details = "Disabled", ntp_raw
         else:
             ntp_status, ntp_details = ntp_raw, "–"
+
+        if laps_status in ("Not Detected", "Disabled") and not is_domain_controller():
+            laps_status = f"[!] {laps_status}"
+
+        ntlm_st_l = ntlm_status.lower()
+        if ntlm_st_l in ("weak", "critical", "warning", "insecure", "high risk") or ntlm_st_l.startswith(
+            ("weak", "critical", "warning")
+        ):
+            ntlm_status = f"[!] {ntlm_status}"
+
+        if ntp_status in ("Stopped", "Disabled"):
+            ntp_status = f"[!] {ntp_status}"
 
         rows = [
             ("Affiliation", aff_type, [aff_name]),
@@ -5998,6 +6693,7 @@ class PasswordPolicy:
         """
         com_initialized = False
         try:
+            import gc
             import win32com.client
 
             try:
@@ -6008,23 +6704,28 @@ class PasswordPolicy:
                 if ce.hresult != -2147417850:
                     raise
 
-            root_dse = win32com.client.GetObject("LDAP://RootDSE")
-            naming_context = root_dse.Get("defaultNamingContext")
+            def _read_adsi():
+                root_dse = win32com.client.GetObject("LDAP://RootDSE")
+                naming_context = root_dse.Get("defaultNamingContext")
 
-            if not naming_context:
-                return "Unknown"
+                if not naming_context:
+                    return "Unknown"
 
-            domain = win32com.client.GetObject(f"LDAP://{naming_context}")
-            pwd_properties = int(domain.Get("pwdProperties"))
+                domain = win32com.client.GetObject(f"LDAP://{naming_context}")
+                pwd_properties = int(domain.Get("pwdProperties"))
 
-            # ADS_UF_PASSWD_COMPLEX = 0x00000001
-            return bool(pwd_properties & 0x00000001)
+                # ADS_UF_PASSWD_COMPLEX = 0x00000001
+                return bool(pwd_properties & 0x00000001)
+
+            return _read_adsi()
 
         except Exception:
             return "Unknown"
         finally:
             if com_initialized:
                 try:
+                    # Release COM wrappers before CoUninitialize() tears down the apartment
+                    gc.collect()
                     pythoncom.CoUninitialize()
                 except Exception:
                     pass
@@ -6468,7 +7169,7 @@ class PasswordPolicy:
         verdict = str(policy.get("Verdict") or "Unknown").strip()
 
         pad = " " * 19
-        lines = ["Illustration:"]
+        lines = ["Diagram:"]
 
         if verdict == "Strong":
             lines.append(f"  [ User Sign-In ] ===( Strong Policy )===> [ {target} ]")
@@ -6545,7 +7246,10 @@ class PasswordPolicy:
             value = policy[key]
 
             report.append(f"{key}:")
-            report.append(f"  {value}")
+            if key == "Verdict" and str(value).strip() == "Weak":
+                report.append(f"  [!] {value}")
+            else:
+                report.append(f"  {value}")
 
             # Add separator only if not the last item
             if i != len(keys) - 1:
@@ -6578,7 +7282,7 @@ class CredentialIntegrity:
                 startupinfo=_STARTUPINFO
             )
             return result.stdout.strip()
-        except Exception as e:
+        except Exception:
             return ""
 
     # --- Hive Access Check ---
@@ -6881,15 +7585,19 @@ class CredentialIntegrity:
     # --- WDigest ---
     def check_wdigest(self):
         try:
-            key = winreg.OpenKey(
+            with winreg.OpenKey(
                 winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest"
-            )
-            value, _ = winreg.QueryValueEx(key, "UseLogonCredential")
+                r"SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest",
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "UseLogonCredential")
             if value == 1:
                 return "WDigest plaintext logon enabled (INSECURE)"
         except FileNotFoundError:
             return "WDigest key not present (safe)"
+        except (PermissionError, OSError):
+            return "Unknown"
         return "WDigest plaintext disabled (safe)"
 
     # --- LSASS Integrity ---
@@ -6941,8 +7649,8 @@ class CredentialIntegrity:
 
         return details
 
-    # --- LSASS Protection ---
-    def check_lsass_protection(self):
+    # --- LSA Protection ---
+    def check_lsa_protection(self):
         global _lsass_protection_cache
         global run_all_clicked
         global single_check
@@ -6968,16 +7676,16 @@ class CredentialIntegrity:
                 0,
                 winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
             ) as key:
-                value = None
+                values = []
                 for val_name in ("RunAsPPL", "RunAsPPLBoot"):
                     try:
-                        value, _ = winreg.QueryValueEx(key, val_name)
-                        break
+                        val, _ = winreg.QueryValueEx(key, val_name)
+                        values.append(val)
                     except FileNotFoundError:
                         continue
-                if value is None:
+                if not values:
                     status = "Disabled (RunAsPPL key not found)"
-                elif value in (1, 2):
+                elif any(v in (1, 2) for v in values):
                     status = "Enabled (Protected Process Light)"
                 else:
                     status = "Disabled (LSASS not PPL-protected)"
@@ -7002,7 +7710,7 @@ class CredentialIntegrity:
         credential_guard_status = self.check_credential_guard()
         wdigest_status = self.check_wdigest()
         lsass_details = self.check_lsass_integrity()
-        lsass_protection_status = self.check_lsass_protection()
+        lsass_protection_status = self.check_lsa_protection()
         lsass_signature_status = self.check_lsass_signature()
         credential_manager_status = self.check_credential_manager()
         cached_credentials_status = self.check_cached_credentials()
@@ -7020,32 +7728,50 @@ class CredentialIntegrity:
         
         # Credential Guard
         report.append("Credential Guard:")
-        report.append(f"  {credential_guard_status}")
+        if str(credential_guard_status).strip().startswith("Disabled"):
+            report.append(f"  [!] {credential_guard_status}")
+        else:
+            report.append(f"  {credential_guard_status}")
         report.append("–" * 50)
 
         # LSASS details
         report.append("LSASS Validation:")
         for key, value in lsass_details.items():
             report.append(f"  {key}:")
-            report.append(f"    {value}")
+            if key == "SuspiciousProcesses" and value:
+                report.append(f"    [!] {value}")
+            elif key == "Path" and "not found" in str(value).lower():
+                report.append(f"    [!] {value}")
+            else:
+                report.append(f"    {value}")
             if key.lower() == "sha256":
                 report.append("  WDigest:")
-                report.append(f"    {wdigest_status}")
-        report.append("–" * 50)
-
-        # LSASS Protection
-        report.append("LSASS Protection (RunAsPPL):")
-        report.append(f"  {lsass_protection_status}")
+                if "INSECURE" in str(wdigest_status) or "enabled" in str(wdigest_status).lower():
+                    report.append(f"    [!] {wdigest_status}")
+                else:
+                    report.append(f"    {wdigest_status}")
         report.append("–" * 50)
 
         # LSASS Signature
         report.append("LSASS Signature:")
-        report.append(f"  {lsass_signature_status}")
+        if str(lsass_signature_status).strip() in ("Invalid", "lsass.exe not found"):
+            report.append(f"  [!] {lsass_signature_status}")
+        else:
+            report.append(f"  {lsass_signature_status}")
+        report.append("–" * 50)
+
+        # LSA Protection
+        report.append("LSA Protection (RunAsPPL):")
+        if str(lsass_protection_status).strip().startswith("Disabled"):
+            report.append(f"  [!] {lsass_protection_status}")
+        else:
+            report.append(f"  {lsass_protection_status}")
         report.append("–" * 50)
 
         # SAM Hive
         report.append("SAM Hive:")
-        report.append(f"  {check_hive_access_status}")
+        sam_fmt = str(check_hive_access_status).replace("    Accessible ⚠️", "    [!] Accessible ⚠️")
+        report.append(f"  {sam_fmt}")
         report.append("–" * 50)
 
         # Credential Manager
@@ -7730,7 +8456,7 @@ class WindowsUpdates:
 
         for url, patterns in sources:
             try:
-                resp = requests.get(url, timeout=10)
+                resp = requests.get(url, timeout=5)
                 resp.raise_for_status()
                 text = resp.text
 
@@ -7979,7 +8705,10 @@ class WindowsUpdates:
                         for item in v:
                             report.append(f"    - {item}")
                     else:
-                        report.append(f"    {v}")
+                        if k == "Status" and str(v).strip() == "Outdated":
+                            report.append(f"    [!] {v}")
+                        else:
+                            report.append(f"    {v}")
 
                     if j != len(subkeys) - 1:
                         report.append("–" * 50)
@@ -7995,3 +8724,769 @@ class WindowsUpdates:
                 report.append("–" * 50)
 
         return "\n".join(report)
+
+
+# ===== Windows Environment Integrity =====
+class WindowsEnvironment:
+    """Read-only audit of Windows registry environment hives, PATH integrity, critical variables, and runtime overrides."""
+
+    _SYS_ENV_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+    _USER_ENV_KEY = r"Environment"
+    _VOL_ENV_KEY = r"Volatile Environment"
+
+    _CRITICAL_OVERRIDE_NAMES = frozenset({
+        "windir", "systemroot", "comspec", "pathext", "systemdrive",
+        "programfiles", "programfiles(x86)", "commonprogramfiles", "psmodulepath",
+    })
+    _SUSPICIOUS_CMD_PATTERNS = (
+        re.compile(r"\b(?:powershell|pwsh|mshta|wscript|cscript|rundll32|regsvr32|certutil|bitsadmin)\b", re.IGNORECASE),
+        re.compile(r"\bcmd(?:\.exe)?\s*/[ck]\b", re.IGNORECASE),
+        re.compile(r"https?://", re.IGNORECASE),
+        re.compile(r"(?:&&|\|\|)"),
+    )
+    _PS_SUSPICIOUS_RE = re.compile(
+        r"(?:\b(?:Invoke-Expression|iex|DownloadString|DownloadFile|WebClient|FromBase64String|Net\.Sockets)\b"
+        r"|-[Ee](?:nc|ncodedCommand)?\s+[A-Za-z0-9+/=]{20,}"
+        r"|-WindowStyle\s+Hidden"
+        r"|https?://)",
+        re.IGNORECASE,
+    )
+    _UNRESOLVED_VAR_RE = re.compile(r"%([A-Za-z0-9_() -]{1,64})%")
+
+    _WRITE_DIR_MASK = 0x00000002 | 0x00000004 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
+    _WRITE_REG_MASK = 0x00000002 | 0x00000004 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
+
+    _NON_ADMIN_SIDS = {
+        "S-1-1-0": "Everyone",
+        "S-1-5-32-545": "BUILTIN\\Users",
+        "S-1-5-11": "Authenticated Users",
+        "S-1-5-4": "Interactive",
+    }
+    _USER_PATH_RISKY_SIDS = {
+        "S-1-1-0": "Everyone",
+        "S-1-5-32-545": "BUILTIN\\Users",
+    }
+
+    @staticmethod
+    def _read_env_hive(root, subkey):
+        """Read all string environment values from a registry hive key. Returns (accessible, values_list, err)."""
+        entries = []
+        try:
+            with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                idx = 0
+                while True:
+                    try:
+                        name, val, reg_type = winreg.EnumValue(key, idx)
+                        idx += 1
+                        if reg_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) and isinstance(val, str):
+                            entries.append((name, val, reg_type))
+                    except OSError:
+                        break
+            return True, entries, None
+        except FileNotFoundError:
+            return False, [], "Not found"
+        except PermissionError:
+            return False, [], "Access Denied"
+        except Exception as e:
+            return False, [], str(e)
+
+    @classmethod
+    def _check_dacl_writable(cls, dacl, write_mask, sid_map):
+        """Return list of human-readable principal labels from sid_map that have write access in dacl."""
+        if dacl is None:
+            return ["Everyone (NULL DACL)"] if "S-1-1-0" in sid_map else []
+        allow_types = {win32security.ACCESS_ALLOWED_ACE_TYPE}
+        deny_types = {win32security.ACCESS_DENIED_ACE_TYPE}
+        object_types = set()
+        if hasattr(win32security, "ACCESS_ALLOWED_OBJECT_ACE_TYPE"):
+            allow_types.add(win32security.ACCESS_ALLOWED_OBJECT_ACE_TYPE)
+            object_types.add(win32security.ACCESS_ALLOWED_OBJECT_ACE_TYPE)
+        if hasattr(win32security, "ACCESS_DENIED_OBJECT_ACE_TYPE"):
+            deny_types.add(win32security.ACCESS_DENIED_OBJECT_ACE_TYPE)
+            object_types.add(win32security.ACCESS_DENIED_OBJECT_ACE_TYPE)
+        inherit_only_flag = getattr(win32security, "INHERIT_ONLY_ACE", 0x08)
+
+        denied_masks = {}
+        allowed = []
+        try:
+            ace_count = dacl.GetAceCount()
+        except Exception:
+            return []
+        for i in range(ace_count):
+            try:
+                ace = dacl.GetAce(i)
+                ace_type, ace_flags = ace[0]
+                if ace_type not in allow_types and ace_type not in deny_types:
+                    continue
+                if ace_flags & inherit_only_flag:
+                    continue
+                mask = ace[1]
+                sid_obj = ace[4] if (ace_type in object_types and len(ace) >= 5) else ace[2]
+                sid_str = win32security.ConvertSidToStringSid(sid_obj)
+            except (TypeError, IndexError, win32security.error):
+                continue
+            if sid_str not in sid_map:
+                continue
+            # Expand GENERIC_ALL / GENERIC_WRITE to cover all write_mask bits for accurate allow/deny cancellation
+            eff_bits = mask
+            if mask & (0x10000000 | 0x40000000):
+                eff_bits |= write_mask
+            if ace_type in deny_types:
+                denied_masks[sid_str] = denied_masks.get(sid_str, 0) | eff_bits
+            elif ace_type in allow_types:
+                effective = eff_bits & ~denied_masks.get(sid_str, 0)
+                if (effective & write_mask) and sid_map[sid_str] not in allowed:
+                    allowed.append(sid_map[sid_str])
+        return allowed
+
+    @classmethod
+    def _is_dir_writable_by_non_admins(cls, dir_path, sid_map):
+        """Check directory NTFS DACL read-only for write access granted to any SID in sid_map."""
+        try:
+            sd = win32security.GetFileSecurity(dir_path, win32security.DACL_SECURITY_INFORMATION)
+            dacl = sd.GetSecurityDescriptorDacl()
+            return cls._check_dacl_writable(dacl, cls._WRITE_DIR_MASK, sid_map)
+        except Exception:
+            return []
+
+    @classmethod
+    def _check_sys_env_reg_acl(cls):
+        """Verify HKLM System Environment registry key is not writable by non-admin principals."""
+        try:
+            sd = win32security.GetNamedSecurityInfo(
+                r"MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                win32security.SE_REGISTRY_KEY,
+                win32security.DACL_SECURITY_INFORMATION,
+            )
+            dacl = sd.GetSecurityDescriptorDacl()
+            return cls._check_dacl_writable(dacl, cls._WRITE_REG_MASK, cls._NON_ADMIN_SIDS)
+        except Exception:
+            return []
+
+    @staticmethod
+    def _is_network_path(path_str):
+        """Detect UNC paths or mapped remote drives without triggering slow SMB disk I/O."""
+        s = (path_str or "").strip().strip('"')
+        if not s:
+            return False
+        if s.startswith(("\\\\", "//")):
+            return True
+        if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+            try:
+                import ctypes
+                k32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
+                k32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+                k32.GetDriveTypeW.restype = ctypes.c_uint
+                if k32.GetDriveTypeW(f"{s[0]}:\\") == 4:  # DRIVE_REMOTE
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @classmethod
+    def _has_network_path_entry(cls, raw_val):
+        """Return True if raw_val (single path or semicolon-delimited list) contains a UNC/remote path."""
+        return any(cls._is_network_path(p) for p in str(raw_val or "").split(";") if p.strip())
+
+    @staticmethod
+    def _is_relative_path(path_str):
+        """Return True if a non-empty PATH entry is relative (not drive-anchored and not UNC)."""
+        s = (path_str or "").strip().strip('"')
+        if not s:
+            return False
+        if s.startswith(("\\\\", "//")):
+            return False
+        if len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("\\", "/"):
+            return False
+        if len(s) == 2 and s[0].isalpha() and s[1] == ":":
+            return True  # e.g. 'C:' without trailing slash is CWD-relative on Windows
+        return True
+
+    @classmethod
+    def _expand_env_with_map(cls, raw_val, env_lookup):
+        """Expand %VAR% references case-insensitively using env_lookup + os.environ; return (expanded, unresolved_list)."""
+        unresolved = []
+
+        def _repl(match):
+            token = match.group(1)
+            kl = token.lower()
+            if kl in env_lookup:
+                return env_lookup[kl]
+            for ek, ev in os.environ.items():
+                if ek.lower() == kl:
+                    return ev
+            unresolved.append(f"%{token}%")
+            return match.group(0)
+
+        expanded = cls._UNRESOLVED_VAR_RE.sub(_repl, raw_val)
+        return expanded, unresolved
+
+    @staticmethod
+    def _get_documents_dir():
+        """Resolve current user's Documents folder (handling OneDrive Known Folder Move)."""
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "Personal")
+                if isinstance(val, str) and val.strip():
+                    expanded = os.path.expandvars(val.strip())
+                    if os.path.isdir(expanded):
+                        return expanded
+        except Exception:
+            pass
+        return os.path.join(os.path.expanduser("~"), "Documents")
+
+    def get_windows_environment(self):
+        """Run all Windows Environment Integrity checks (cached cleanly across audit scoring)."""
+        global _windows_env_cache
+        if _windows_env_cache is not None and not run_all_clicked and not single_check:
+            return _windows_env_cache
+
+        if sys.platform != "win32":
+            _windows_env_cache = {"verdict": "Unknown", "error": "Windows only"}
+            return _windows_env_cache
+
+        detections = []
+        informational = []
+
+        # 1. Read Registry Environment Hives
+        sys_ok, sys_entries, sys_err = self._read_env_hive(winreg.HKEY_LOCAL_MACHINE, self._SYS_ENV_KEY)
+        usr_ok, usr_entries, usr_err = self._read_env_hive(winreg.HKEY_CURRENT_USER, self._USER_ENV_KEY)
+        vol_ok, vol_entries, vol_err = self._read_env_hive(winreg.HKEY_CURRENT_USER, self._VOL_ENV_KEY)
+
+        if not sys_ok and not usr_ok:
+            _windows_env_cache = {"verdict": "Unknown", "error": sys_err or usr_err or "Registry unavailable"}
+            return _windows_env_cache
+
+        sys_map = {k.lower(): (k, v, t) for k, v, t in sys_entries}
+        usr_map = {k.lower(): (k, v, t) for k, v, t in usr_entries}
+        vol_map = {k.lower(): (k, v, t) for k, v, t in vol_entries}
+
+        # Combined expansion lookup (process env + System + User + Volatile)
+        expand_lookup = {k.lower(): v for k, v in os.environ.items()}
+        for src_map in (sys_map, usr_map, vol_map):
+            for kl, (_orig_k, val, _t) in src_map.items():
+                if "%" not in val:
+                    expand_lookup[kl] = val
+
+        # Check System Environment registry ACL
+        sys_reg_writers = self._check_sys_env_reg_acl() if sys_ok else []
+        sys_reg_issues = []
+        if not sys_ok:
+            sys_reg_issues.append(f"Unreadable ({sys_err})")
+        elif sys_reg_writers:
+            msg = f"Writable by non-admin principal(s): {', '.join(sys_reg_writers)}"
+            sys_reg_issues.append(msg)
+            detections.append(f"System Environment registry key {msg}")
+
+        usr_reg_issues = []
+        if not usr_ok and usr_err != "Not found":
+            usr_reg_issues.append(f"Unreadable ({usr_err})")
+
+        vol_reg_issues = []
+        if not vol_ok and vol_err != "Not found":
+            vol_reg_issues.append(f"Unreadable ({vol_err})")
+
+        # 2. PATH Integrity (from Registry, avoiding PyInstaller _MEIPASS process PATH pollution)
+        writable_dirs = []
+        relative_paths = []
+        network_paths = []
+        unresolved_vars = []
+        sys_path_info_notes = []
+        usr_path_info_notes = []
+
+        def _audit_path_value(scope_label, raw_path, sid_map, info_notes):
+            if raw_path is None or not str(raw_path).strip():
+                if scope_label == "System":
+                    detections.append("System PATH is missing or empty")
+                    return "Missing"
+                return "Not configured"
+            raw_parts = raw_path.split(";")
+            seen_norm = set()
+            empty_cnt = 0
+            dup_cnt = 0
+            missing_cnt = 0
+            scope_has_finding = False
+
+            for idx_p, part in enumerate(raw_parts):
+                stripped = part.strip()
+                if not stripped:
+                    # Trailing semicolon is benign; internal ';;' is an empty entry
+                    if idx_p < len(raw_parts) - 1:
+                        empty_cnt += 1
+                    continue
+
+                expanded, unres = self._expand_env_with_map(stripped, expand_lookup)
+                for tok in unres:
+                    unresolved_vars.append((f"{scope_label} PATH", tok, stripped))
+
+                cleaned = expanded.strip().strip('"')
+                if not cleaned:
+                    continue
+
+                # Skip path-form and disk checks when an unresolved %VAR% token remains
+                if unres or cleaned.startswith("%"):
+                    continue
+
+                norm_key = os.path.normcase(os.path.normpath(cleaned))
+                if norm_key in seen_norm:
+                    dup_cnt += 1
+                    continue
+                seen_norm.add(norm_key)
+
+                # Check network / UNC BEFORE os.path.isdir() so unreachable shares never hang
+                if self._is_network_path(cleaned):
+                    entry_desc = f"[{scope_label}] {cleaned}"
+                    network_paths.append(entry_desc)
+                    detections.append(f"Network path in {scope_label} PATH: {cleaned}")
+                    scope_has_finding = True
+                    continue
+
+                if self._is_relative_path(cleaned):
+                    entry_desc = f"[{scope_label}] {cleaned}"
+                    relative_paths.append(entry_desc)
+                    detections.append(f"Relative path in {scope_label} PATH: {cleaned}")
+                    scope_has_finding = True
+                    continue
+
+                if not os.path.isdir(cleaned):
+                    missing_cnt += 1
+                    continue
+
+                writers = self._is_dir_writable_by_non_admins(cleaned, sid_map)
+                if writers:
+                    entry_desc = f"[{scope_label}] {cleaned} ({', '.join(writers)})"
+                    writable_dirs.append(entry_desc)
+                    detections.append(f"Writable {scope_label} PATH directory: {cleaned} ({', '.join(writers)})")
+                    scope_has_finding = True
+
+            if empty_cnt:
+                info_notes.append(f"{empty_cnt} empty entry(ies)")
+            if dup_cnt:
+                info_notes.append(f"{dup_cnt} duplicate entry(ies)")
+            if missing_cnt:
+                info_notes.append(f"{missing_cnt} nonexistent directory(ies)")
+            if info_notes:
+                informational.append(f"{scope_label} PATH: {', '.join(info_notes)}")
+
+            if scope_has_finding:
+                return "Review (Exposure Detected)"
+            if info_notes:
+                return f"Valid ({', '.join(info_notes)})"
+            return "Valid"
+
+        raw_sys_path = sys_map["path"][1] if "path" in sys_map else None
+        raw_usr_path = usr_map["path"][1] if "path" in usr_map else None
+
+        sys_path_status = (
+            _audit_path_value("System", raw_sys_path, self._NON_ADMIN_SIDS, sys_path_info_notes)
+            if sys_ok
+            else "Unreadable"
+        )
+        usr_path_status = (
+            _audit_path_value("User", raw_usr_path, self._USER_PATH_RISKY_SIDS, usr_path_info_notes)
+            if (usr_ok or usr_err == "Not found")
+            else "Unreadable"
+        )
+
+        # 3. Critical Windows Variables
+        sys_root = (os.environ.get("SystemRoot") or "").strip()
+        windir_val = (os.environ.get("WINDIR") or "").strip()
+        sys_drive = (os.environ.get("SystemDrive") or "").strip()
+        comspec_raw = (sys_map["comspec"][1] if "comspec" in sys_map else os.environ.get("ComSpec") or "").strip()
+        comspec_exp, comspec_unres = self._expand_env_with_map(comspec_raw, expand_lookup)
+        pathext_raw = (sys_map["pathext"][1] if "pathext" in sys_map else os.environ.get("PATHEXT") or "").strip()
+
+        sys_root_ok = bool(sys_root) and os.path.isdir(sys_root)
+        windir_ok = bool(windir_val) and os.path.isdir(windir_val) and (
+            not sys_root_ok or os.path.normcase(os.path.normpath(windir_val)) == os.path.normcase(os.path.normpath(sys_root))
+        )
+        sys_drive_ok = bool(re.fullmatch(r"[A-Za-z]:", sys_drive)) and os.path.isdir(sys_drive + "\\")
+        expected_cmd = os.path.normcase(os.path.join(sys_root, "System32", "cmd.exe")) if sys_root else ""
+        comspec_ok = (
+            bool(comspec_exp)
+            and os.path.isfile(comspec_exp)
+            and (not expected_cmd or os.path.normcase(os.path.normpath(comspec_exp)) == expected_cmd)
+        )
+        pathext_items = [x.strip().upper() for x in pathext_raw.split(";") if x.strip()]
+        required_exts = {".COM", ".EXE", ".BAT", ".CMD"}
+        bad_pathext_items = [x for x in pathext_items if not re.fullmatch(r"\.[A-Z0-9_]{1,10}", x)]
+        pathext_ok = required_exts.issubset(set(pathext_items)) and not bad_pathext_items
+
+        critical_vars = {
+            "SystemRoot": (sys_root or "Missing", sys_root_ok),
+            "WINDIR": (windir_val or "Missing", windir_ok),
+            "SystemDrive": (sys_drive or "Missing", sys_drive_ok),
+            "ComSpec": (comspec_exp or "Missing", comspec_ok),
+            "PATHEXT": (pathext_raw or "Missing", pathext_ok),
+        }
+        for cname, (cval, cok) in critical_vars.items():
+            if not cok:
+                detections.append(f"Invalid critical variable {cname}: {cval}")
+        for tok in comspec_unres:
+            unresolved_vars.append(("System ComSpec", tok, comspec_raw))
+
+        # 4. Execution and Runtime Overrides
+        # 4a. CMD AutoRun (HKLM, HKCU, WOW6432Node)
+        cmd_autorun = []
+        for root, scope_name, subk in (
+            (winreg.HKEY_LOCAL_MACHINE, "HKLM", r"Software\Microsoft\Command Processor"),
+            (winreg.HKEY_CURRENT_USER, "HKCU", r"Software\Microsoft\Command Processor"),
+            (winreg.HKEY_LOCAL_MACHINE, "HKLM (WOW6432)", r"Software\WOW6432Node\Microsoft\Command Processor"),
+        ):
+            try:
+                with winreg.OpenKey(root, subk, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                    val, _ = winreg.QueryValueEx(k, "AutoRun")
+                    if isinstance(val, str) and val.strip():
+                        cmd_autorun.append((scope_name, val.strip()))
+                        detections.append(f"CMD AutoRun configured ({scope_name}): {val.strip()[:100]}")
+            except OSError:
+                continue
+
+        # 4b. PowerShell AutoRun (6 startup profile paths)
+        docs_dir = self._get_documents_dir()
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        ps_profile_candidates = [
+            ("AllUsersAllHosts (WinPS)", os.path.join(sys_root or r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "profile.ps1"), True),
+            ("AllUsersCurrentHost (WinPS)", os.path.join(sys_root or r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "Microsoft.PowerShell_profile.ps1"), True),
+            ("AllUsersAllHosts (PS7)", os.path.join(prog_files, "PowerShell", "7", "profile.ps1"), True),
+            ("CurrentUserAllHosts (WinPS)", os.path.join(docs_dir, "WindowsPowerShell", "profile.ps1"), False),
+            ("CurrentUserCurrentHost (WinPS)", os.path.join(docs_dir, "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1"), False),
+            ("CurrentUserAllHosts (PS7)", os.path.join(docs_dir, "PowerShell", "profile.ps1"), False),
+            ("CurrentUserCurrentHost (PS7)", os.path.join(docs_dir, "PowerShell", "Microsoft.PowerShell_profile.ps1"), False),
+        ]
+        ps_autorun = []
+        for p_scope, p_path, is_machine_scope in ps_profile_candidates:
+            try:
+                if os.path.isfile(p_path) and os.path.getsize(p_path) > 0:
+                    susp = False
+                    try:
+                        with open(p_path, "rb") as pf:
+                            raw_bytes = pf.read(32768)
+                        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+                            sample = raw_bytes.decode("utf-16", errors="replace")
+                        elif b"\x00" in raw_bytes[:256]:
+                            sample = raw_bytes.decode("utf-16-le", errors="replace")
+                        else:
+                            sample = raw_bytes.decode("utf-8-sig", errors="replace")
+                        susp = bool(self._PS_SUSPICIOUS_RE.search(sample))
+                    except OSError:
+                        pass
+                    ps_autorun.append((p_scope, p_path, is_machine_scope or susp))
+                    if is_machine_scope or susp:
+                        detections.append(f"PowerShell profile detected ({p_scope}): {p_path}")
+                    else:
+                        informational.append(f"User PowerShell profile present ({p_scope}): {p_path}")
+            except OSError:
+                continue
+
+        # 4c. Runtime Injection / Startup Variables across HKLM, HKCU, Volatile, and Process Env
+        def _collect_vars(var_names):
+            found = []
+            seen_kv = set()
+            sources = [
+                ("HKLM", sys_map),
+                ("HKCU", usr_map),
+                ("Volatile", vol_map),
+            ]
+            for vname in var_names:
+                vl = vname.lower()
+                reg_vals = set()
+                for s_label, s_map in sources:
+                    if vl in s_map:
+                        orig_k, val, _ = s_map[vl]
+                        val_s = val.strip()
+                        if val_s:
+                            key_id = (s_label, orig_k.lower(), val_s)
+                            if key_id not in seen_kv:
+                                seen_kv.add(key_id)
+                                found.append((s_label, orig_k, val_s))
+                            reg_vals.add(val_s)
+                proc_v = (os.environ.get(vname) or "").strip()
+                if proc_v and proc_v not in reg_vals:
+                    found.append(("Process", vname, proc_v))
+            return found
+
+        dotnet_prof = _collect_vars(["COR_ENABLE_PROFILING", "COR_PROFILER", "COR_PROFILER_PATH", "COR_PROFILER_PATH_32", "COR_PROFILER_PATH_64"])
+        coreclr_prof = _collect_vars(["CORECLR_ENABLE_PROFILING", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH", "CORECLR_PROFILER_PATH_32", "CORECLR_PROFILER_PATH_64"])
+        python_ov = _collect_vars(["PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME"])
+        node_ov = _collect_vars(["NODE_OPTIONS", "NODE_PATH"])
+        java_ov = _collect_vars(["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"])
+
+        if any(k.upper() != "COR_ENABLE_PROFILING" or v == "1" for _, k, v in dotnet_prof):
+            detections.append(".NET Profiling environment variable configured")
+        if any(k.upper() != "CORECLR_ENABLE_PROFILING" or v == "1" for _, k, v in coreclr_prof):
+            detections.append("CoreCLR Profiling environment variable configured")
+        for s_lbl, k, v in python_ov:
+            if k.upper() == "PYTHONSTARTUP" or self._has_network_path_entry(v):
+                detections.append(f"Python runtime override ({s_lbl} {k}={v[:80]})")
+            else:
+                informational.append(f"Python override ({s_lbl} {k})")
+        for s_lbl, k, v in node_ov:
+            if re.search(r"(?:--require|-r\b|--import|--inspect)", v, re.IGNORECASE) or self._has_network_path_entry(v):
+                detections.append(f"Node.js startup injection option ({s_lbl} {k}={v[:80]})")
+            else:
+                informational.append(f"Node.js option ({s_lbl} {k})")
+        for s_lbl, k, v in java_ov:
+            if re.search(r"(?:-javaagent|-agentlib|-agentpath)", v, re.IGNORECASE):
+                detections.append(f"Java agent startup option ({s_lbl} {k}={v[:80]})")
+            else:
+                informational.append(f"Java option ({s_lbl} {k})")
+
+        # 5. Environment Variable Anomalies
+        suspicious_exec_refs = []
+        unexpected_overrides = []
+        skip_exec_scan = {"path", "comspec", "psmodulepath", "pathext", "prompt"}
+
+        for scope_name, entries in (("System", sys_entries), ("User", usr_entries), ("Volatile", vol_entries)):
+            for var_name, val, reg_type in entries:
+                vl = var_name.lower()
+                val_s = val.strip()
+                if not val_s:
+                    continue
+
+                # Unresolved %VAR% in REG_EXPAND_SZ (outside PATH/ComSpec already scanned)
+                if reg_type == winreg.REG_EXPAND_SZ and vl not in ("path", "comspec"):
+                    _, unres = self._expand_env_with_map(val_s, expand_lookup)
+                    for tok in unres:
+                        unresolved_vars.append((f"{scope_name} {var_name}", tok, val_s[:80]))
+
+                # Unexpected User / Volatile overrides of critical System variables (e.g. HKCU\Environment\windir UAC bypass)
+                if scope_name in ("User", "Volatile") and vl in self._CRITICAL_OVERRIDE_NAMES:
+                    # Allow harmless Volatile SystemDrive/PSModulePath only if identical to System (after expansion); otherwise flag
+                    sys_ref = sys_map[vl][1].strip() if vl in sys_map else (os.environ.get(var_name) or "").strip()
+                    val_exp, _ = self._expand_env_with_map(val_s, expand_lookup)
+                    ref_exp, _ = self._expand_env_with_map(sys_ref, expand_lookup) if sys_ref else ("", [])
+                    val_norm = os.path.normcase(os.path.normpath(val_exp.strip())) if val_exp.strip() else ""
+                    ref_norm = os.path.normcase(os.path.normpath(ref_exp.strip())) if ref_exp.strip() else ""
+                    if scope_name == "User" or (not ref_norm) or (val_norm != ref_norm):
+                        unexpected_overrides.append((scope_name, var_name, val_s))
+                        detections.append(f"Critical variable overridden in {scope_name} hive: {var_name}={val_s[:80]}")
+                        if scope_name == "User":
+                            usr_reg_issues.append(f"Overrides critical variable {var_name}")
+                        else:
+                            vol_reg_issues.append(f"Overrides critical variable {var_name}")
+
+                # Suspicious executable / command-chaining / URL references in non-standard env vars
+                if vl not in skip_exec_scan:
+                    # Skip well-known benign URL-holding proxy/config vars handled by SuspiciousProxy
+                    if vl in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+                        continue
+                    if any(pat.search(val_s) for pat in self._SUSPICIOUS_CMD_PATTERNS):
+                        snippet = val_s if len(val_s) <= 90 else val_s[:87] + "..."
+                        suspicious_exec_refs.append((scope_name, var_name, snippet))
+                        detections.append(f"Suspicious command reference in {scope_name} {var_name}")
+
+        if unresolved_vars:
+            informational.append(f"{len(unresolved_vars)} unresolved environment variable token(s)")
+
+        verdict = "Detected" if detections else "Default"
+
+        _windows_env_cache = {
+            "verdict": verdict,
+            "detections": detections,
+            "informational": informational,
+            "registry_hives": {
+                "system": {
+                    "path": f"HKLM\\{self._SYS_ENV_KEY}",
+                    "status": "Valid" if not sys_reg_issues else f"Warning ({'; '.join(sys_reg_issues)})",
+                },
+                "user": {
+                    "path": f"HKCU\\{self._USER_ENV_KEY}",
+                    "status": "Valid" if not usr_reg_issues else f"Warning ({'; '.join(usr_reg_issues)})",
+                },
+                "volatile": {
+                    "path": f"HKCU\\{self._VOL_ENV_KEY}",
+                    "status": "Valid" if not vol_reg_issues else f"Warning ({'; '.join(vol_reg_issues)})",
+                },
+            },
+            "path_integrity": {
+                "system_path": sys_path_status,
+                "user_path": usr_path_status,
+                "writable_dirs": writable_dirs,
+                "relative_paths": relative_paths,
+                "network_paths": network_paths,
+            },
+            "critical_vars": critical_vars,
+            "execution_overrides": {
+                "cmd_autorun": cmd_autorun,
+                "powershell_autorun": ps_autorun,
+                "dotnet_profiling": dotnet_prof,
+                "coreclr_profiling": coreclr_prof,
+                "python_overrides": python_ov,
+                "node_options": node_ov,
+                "java_options": java_ov,
+            },
+            "anomalies": {
+                "unresolved_vars": unresolved_vars,
+                "suspicious_exec_refs": suspicious_exec_refs,
+                "unexpected_overrides": unexpected_overrides,
+            },
+        }
+        return _windows_env_cache
+
+    def format_windows_environment(self, data):
+        """Render Windows Environment Integrity report in structured sections."""
+        if not isinstance(data, dict) or data.get("verdict") == "Unknown":
+            err = data.get("error", "Unavailable") if isinstance(data, dict) else "Unavailable"
+            return f"\n  Unable to inspect environment ({err})"
+
+        sep = "–" * 50
+        lines = [""]
+
+        # 1. Registry Environment Variables
+        hives = data.get("registry_hives") or {}
+        lines.append("Registry Environment Variables:")
+        for label, key in (
+            ("System Environment", "system"),
+            ("User Environment", "user"),
+            ("Volatile Environment", "volatile"),
+        ):
+            h = hives.get(key) or {}
+            h_status = h.get("status", "Unknown")
+            lines.append(f"  {label}:")
+            lines.append(f"    {h.get('path', 'N/A')}")
+            if str(h_status).startswith("Warning"):
+                lines.append(f"    [!] {h_status}")
+            else:
+                lines.append(f"    {h_status}")
+            if key != "volatile":
+                lines.append("")
+
+        lines.append("")
+        lines.append(sep)
+
+        # 2. PATH Integrity
+        pi = data.get("path_integrity") or {}
+        lines.append("PATH Integrity:")
+        sys_p = pi.get("system_path", "Unknown")
+        usr_p = pi.get("user_path", "Unknown")
+        lines.append("  System PATH:")
+        lines.append(f"    [!] {sys_p}" if str(sys_p).startswith(("Review", "Missing")) else f"    {sys_p}")
+        lines.append("  User PATH:")
+        lines.append(f"    [!] {usr_p}" if str(usr_p).startswith("Review") else f"    {usr_p}")
+
+        for lbl, key in (
+            ("Writable PATH Directories", "writable_dirs"),
+            ("Relative Paths", "relative_paths"),
+            ("Network Paths", "network_paths"),
+        ):
+            items = pi.get(key) or []
+            lines.append(f"  {lbl}:")
+            if not items:
+                lines.append("    None detected")
+            else:
+                for it in items[:15]:
+                    lines.append(f"    [!] {it}")
+                if len(items) > 15:
+                    lines.append(f"    ... (+{len(items) - 15} more)")
+
+        lines.append("")
+        lines.append(sep)
+
+        # 3. Critical Windows Variables
+        cv = data.get("critical_vars") or {}
+        lines.append("Critical Windows Variables:")
+        for cname in ("SystemRoot", "WINDIR", "SystemDrive", "ComSpec", "PATHEXT"):
+            val, is_ok = cv.get(cname, ("Missing", False))
+            lines.append(f"  {cname}:")
+            if cname == "PATHEXT":
+                lines.append("    Valid" if is_ok else f"    [!] Invalid ({val})")
+            else:
+                state = "Valid" if is_ok else "Invalid"
+                prefix = "    " if is_ok else "    [!] "
+                lines.append(f"{prefix}{val} ({state})")
+
+        lines.append("")
+        lines.append(sep)
+
+        # 4. Execution and Runtime Overrides
+        eo = data.get("execution_overrides") or {}
+        lines.append("Execution and Runtime Overrides:")
+
+        cmd_ar = eo.get("cmd_autorun") or []
+        lines.append("  CMD AutoRun:")
+        if not cmd_ar:
+            lines.append("    Not configured")
+        else:
+            for sc, val in cmd_ar:
+                lines.append(f"    [!] {sc}: {val}")
+
+        ps_ar = eo.get("powershell_autorun") or []
+        lines.append("  PowerShell AutoRun:")
+        if not ps_ar:
+            lines.append("    Not configured")
+        else:
+            for p_scope, p_path, is_risky in ps_ar:
+                if is_risky:
+                    lines.append(f"    [!] {p_scope}: {p_path}")
+                else:
+                    lines.append(f"    Configured (Informational) — {p_scope}: {p_path}")
+
+        for lbl, key in (
+            (".NET Profiling", "dotnet_profiling"),
+            ("CoreCLR Profiling", "coreclr_profiling"),
+            ("Python Runtime Overrides", "python_overrides"),
+            ("Node.js Startup Options", "node_options"),
+            ("Java Startup Options", "java_options"),
+        ):
+            items = eo.get(key) or []
+            lines.append(f"  {lbl}:")
+            if not items:
+                lines.append("    Not configured")
+            else:
+                for sc, vname, vval in items:
+                    is_risky = False
+                    if key in ("dotnet_profiling", "coreclr_profiling"):
+                        is_risky = (vname.upper() not in ("COR_ENABLE_PROFILING", "CORECLR_ENABLE_PROFILING") or vval == "1")
+                    elif key == "python_overrides":
+                        is_risky = (vname.upper() == "PYTHONSTARTUP" or self._has_network_path_entry(vval))
+                    elif key == "node_options":
+                        is_risky = bool(re.search(r"(?:--require|-r\b|--import|--inspect)", vval, re.IGNORECASE)) or self._has_network_path_entry(vval)
+                    elif key == "java_options":
+                        is_risky = bool(re.search(r"(?:-javaagent|-agentlib|-agentpath)", vval, re.IGNORECASE))
+                    prefix = "    [!] " if is_risky else "    "
+                    lines.append(f"{prefix}{sc}: {vname}={vval}")
+
+        lines.append("")
+        lines.append(sep)
+
+        # 5. Environment Variable Anomalies
+        an = data.get("anomalies") or {}
+        lines.append("Environment Variable Anomalies:")
+
+        unres = an.get("unresolved_vars") or []
+        lines.append("  Unresolved Variables:")
+        if not unres:
+            lines.append("    None detected")
+        else:
+            for sc, tok, raw_s in unres[:15]:
+                lines.append(f"    {sc}: {tok} (in {raw_s})")
+            if len(unres) > 15:
+                lines.append(f"    ... (+{len(unres) - 15} more)")
+
+        srefs = an.get("suspicious_exec_refs") or []
+        lines.append("  Suspicious Executable References:")
+        if not srefs:
+            lines.append("    None detected")
+        else:
+            for sc, vname, snip in srefs[:15]:
+                lines.append(f"    [!] {sc} {vname}: {snip}")
+
+        uov = an.get("unexpected_overrides") or []
+        lines.append("  Unexpected Overrides:")
+        if not uov:
+            lines.append("    None detected")
+        else:
+            for sc, vname, vval in uov[:15]:
+                lines.append(f"    [!] {sc} overrides {vname}={vval}")
+
+        return "\n".join(lines)
+
+    def show_windows_environment(self):
+        data = self.get_windows_environment()
+        return self.format_windows_environment(data)

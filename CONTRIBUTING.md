@@ -1,6 +1,6 @@
 # Contributing to Secuditor Lite
 
-Thank you for your interest in contributing to **Secuditor Lite**, Contributions such as code, documentation, testing, ideas, and feedback are welcome.
+Thank you for your interest in contributing to **Secuditor Lite**. Contributions such as code, documentation, testing, ideas, and feedback are welcome.
 
 ---
 
@@ -21,7 +21,7 @@ For clear attribution and meaningful contribution tracking:
 By contributing, you agree to uphold the following principles:
 
 * All contributions must support **legal, ethical, and authorized diagnostics** only
-* Being respectful of differing opinions, viewpoints, experiences, and Feedback
+* Be respectful of differing opinions, viewpoints, experiences, and feedback
 * The maintainer reserves the right to reject contributions that conflict with these principles
 
 ---
@@ -65,7 +65,7 @@ To keep the project clean and consistent, please follow these rules:
 * Python version: Python 3.10 or later
 * Avoid OS-specific hacks unless clearly isolated
 * Write clear, readable, and well-commented code
-* Platform compatibility: Maintain compatibility with supported Windows
+* Platform compatibility: Maintain compatibility with supported Windows versions
 
 ---
 

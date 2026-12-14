@@ -4,7 +4,6 @@ import os
 import sys
 import re
 import base64
-import stat
 import time
 import contextlib
 import hashlib
@@ -190,7 +189,6 @@ IGNORED_TEMP_DIR_PATTERNS = tuple(
 
 # --- Data for SSL/TLS Interception ---
 LEGIT_ISSUERS = SEC["legit_issuers"]
-PUBLIC_CAS = SEC["public_cas"]
 
 # --- Data for Web Browser Scanner ---
 BROWSER_HIGH_RISK_PERMISSIONS = set(
@@ -347,21 +345,26 @@ class SSLInspection:
         if not text:
             return None
         chosen = None
-        if "=" in text and "://" not in text:
+        # Split on ';' or whitespace (WinHTTP uses space-separated scheme=host:port entries)
+        tokens = [t.strip() for t in re.split(r"[;\s]+", text) if t.strip()]
+        if any("=" in tok for tok in tokens):
             parts = {}
-            for seg in text.split(";"):
+            for seg in tokens:
                 if "=" in seg:
                     k, v = seg.split("=", 1)
                     parts[k.strip().lower()] = v.strip()
             chosen = parts.get("https") or parts.get("http")
-        else:
-            chosen = text.split(";")[0].strip()
+        elif tokens:
+            chosen = tokens[0]
         if not chosen:
             return None
         if "://" not in chosen:
             chosen = f"http://{chosen}"
         try:
             u = urlparse(chosen)
+            # Only HTTP/HTTPS proxies support HTTP CONNECT tunneling (never send HTTP CONNECT to socks*://)
+            if (u.scheme or "").lower() not in ("http", "https"):
+                return None
             if u.hostname:
                 return u.hostname, int(u.port or 8080)
         except Exception:
@@ -509,30 +512,37 @@ class SSLInspection:
                     raw_ctx.verify_mode = ssl.CERT_NONE
                     return self._fetch_peer_cert(host, port, raw_ctx, proxy=proxy_arg)
 
-            try:
-                der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
-            except (OSError, TimeoutError) as direct_err:
-                if configured_proxy:
-                    active_proxy = configured_proxy
-                    try:
-                        der, tls_version, peer_ip = _stage1_fetch(proxy_arg=active_proxy)
-                    except self._ProxyAuthRequiredError as auth_err:
-                        return {
-                            "error": str(auth_err),
-                            "ssl_interception_detected": False,
-                            "interception_legit": False,
-                            "interception_reason": str(auth_err),
-                            "verdict": "Unknown",
-                        }
-                elif has_pac:
+            if configured_proxy:
+                # Probe through the configured HTTP/HTTPS proxy first so active MITM/corporate proxies
+                # are not bypassed when direct port 443 egress is also open; fall back to direct if unreachable.
+                active_proxy = configured_proxy
+                try:
+                    der, tls_version, peer_ip = _stage1_fetch(proxy_arg=active_proxy)
+                except self._ProxyAuthRequiredError as auth_err:
                     return {
-                        "error": f"Direct TLS blocked (PAC proxy configured): {direct_err}",
+                        "error": str(auth_err),
                         "ssl_interception_detected": False,
                         "interception_legit": False,
-                        "interception_reason": "Direct TLS unreachable (PAC proxy configured)",
+                        "interception_reason": str(auth_err),
                         "verdict": "Unknown",
                     }
-                else:
+                except (OSError, TimeoutError):
+                    active_proxy = None
+                    os_trusted = True
+                    verify_error = None
+                    der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
+            else:
+                try:
+                    der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
+                except (OSError, TimeoutError) as direct_err:
+                    if has_pac:
+                        return {
+                            "error": f"Direct TLS blocked (PAC proxy configured): {direct_err}",
+                            "ssl_interception_detected": False,
+                            "interception_legit": False,
+                            "interception_reason": "Direct TLS unreachable (PAC proxy configured)",
+                            "verdict": "Unknown",
+                        }
                     raise
 
             fingerprint_stage1 = hashlib.sha256(der).hexdigest()
@@ -733,7 +743,7 @@ class SSLInspection:
             or "Verification anomaly"
         )
 
-        lines = ["Illustration:"]
+        lines = ["Diagram:"]
         if verdict in ("None", "Not Detected"):
             prefix = "  [ This Host ] ===( Verified Direct TLS )===> "
             lines.append(f"{prefix}[ {target} ]")
@@ -767,6 +777,8 @@ class SSLInspection:
         # Verdict block (must be outside string)
         if not verdict or verdict in ("None", "Not Detected"):
             report.append("Analysis:\n  Verdict: Not Detected")
+        elif str(verdict).strip().startswith("Suspicious"):
+            report.append(f"Analysis:\n  Verdict: [!] {verdict}")
         else:
             report.append(f"Analysis:\n  Verdict: {verdict}")
 
@@ -915,7 +927,7 @@ class SuspiciousProxy:
                 status = "NotSigned"
             elif code_u32 == 0x80096010:
                 status = "HashMismatch"
-            elif code_u32 in (0x800B0109, 0x800B010A, 0x800B010C, 0x800B0111, 0x800B0101):
+            elif code_u32 in (0x800B0109, 0x800B010A, 0x800B010C, 0x800B0111, 0x800B0101, 0x800B0004, 0x800B010B, 0x80092026):
                 status = "NotTrusted"
             else:
                 status = "Unknown"
@@ -1006,18 +1018,24 @@ class SuspiciousProxy:
             ]
             pac = hkcu_pac or hklm_pac or pol_pac
 
+        manual_parts = []
+        raw_manual_parts = []
         for enabled, server, prefix in sources:
             if enabled and server:
-                manual = f"{prefix}{server}"
-                raw_manual = server
-                break
+                entry = f"{prefix}{server}"
+                if entry not in manual_parts:
+                    manual_parts.append(entry)
+                if server not in raw_manual_parts:
+                    raw_manual_parts.append(server)
+        manual = "; ".join(manual_parts) if manual_parts else None
+        raw_manual = "; ".join(raw_manual_parts) if raw_manual_parts else ""
 
         return {
             "manual": manual,
             "raw_manual": raw_manual,
             "pac": pac,
             "autodetect": hkcu_auto,
-            "policy_enforced": bool(pol_enable and (pol_server or pol_pac)) or (pol_per_user == 0),
+            "policy_enforced": bool((pol_enable and pol_server) or pol_pac) or (pol_per_user == 0),
         }
 
     @staticmethod
@@ -1276,9 +1294,6 @@ class SuspiciousProxy:
             elif legit and not high_risk_triggers:
                 verdict = "Likely Legitimate"
                 reason = legit_reason
-            elif not triggers:
-                verdict = "Unknown"
-                reason = None
             else:
                 verdict = "Suspicious"
                 reason = ", ".join(triggers)
@@ -1292,7 +1307,7 @@ class SuspiciousProxy:
                 "verdict": verdict,
                 "triggers": triggers,
                 "wininet_manual": wininet["manual"] or "Disabled",
-                "wininet_pac": pac_url or "None",
+                "wininet_pac": wininet["pac"] or "None",
                 "wininet_autodetect": wininet["autodetect"],
                 "winhttp_proxy": winhttp_display,
                 "env_proxy": env_summary,
@@ -1365,7 +1380,7 @@ class SuspiciousProxy:
             or "Check failed"
         )
 
-        lines = ["Illustration:"]
+        lines = ["Diagram:"]
         if verdict in ("None", "Not Detected") or (not proxy_detected and verdict not in ("Suspicious", "Unknown")):
             prefix = "  [ Local Apps ] ===( Direct Connection )===> "
             lines.append(f"{prefix}[ Internet ]")
@@ -1398,6 +1413,8 @@ class SuspiciousProxy:
 
         if not verdict or verdict in ("None", "Not Detected"):
             report.append("Analysis:\n  Verdict: Not Detected")
+        elif str(verdict).strip().startswith("Suspicious"):
+            report.append(f"Analysis:\n  Verdict: [!] {verdict}")
         else:
             report.append(f"Analysis:\n  Verdict: {verdict}")
 
@@ -1642,22 +1659,6 @@ class SensitivePaths:
         except Exception:
             return "private", "Private"
 
-    @classmethod
-    def has_everyone_permission(cls, path):
-        """Backward-compatible wrapper returning True when Everyone/Anonymous/NULL DACL has access."""
-        level, _ = cls.inspect_acl(path)
-        return level == "exposed"
-
-    @staticmethod
-    def is_hidden(path):
-        """Check Windows FILE_ATTRIBUTE_HIDDEN (not Unix leading-dot convention)."""
-        try:
-            st = os.lstat(path)
-            hidden_flag = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2)
-            return bool(getattr(st, "st_file_attributes", 0) & hidden_flag)
-        except OSError:
-            return False
-
     @staticmethod
     def _inspect_rdp_file(path):
         """
@@ -1696,7 +1697,7 @@ class SensitivePaths:
         return info
 
     @classmethod
-    def _classify_file(cls, path, acl_level, acl_label, rdp_info=None):
+    def _classify_file(cls, path, acl_level, rdp_info=None):
         """Classify a matched sensitive file into (risk_tier, category, detail_note)."""
         base_l = os.path.basename(path).lower()
         _, ext_l = os.path.splitext(base_l)
@@ -1736,10 +1737,7 @@ class SensitivePaths:
             risk = "Low" if is_os_log_db else "Medium"
         elif category == "Credentials & Keys" or ext_l == ".env" or base_l == ".env":
             # Plaintext credential/key files even with Private ACL warrant Medium attention
-            if base_l in {"ntds.dit", "sam", "security", "system", "software"}:
-                risk = "Low"
-            else:
-                risk = "Medium"
+            risk = "Medium"
         else:
             risk = "Low"
 
@@ -1750,10 +1748,9 @@ class SensitivePaths:
         """
         Return True for public CA trust bundles or .pem files containing only public
         certificates/keys with no PRIVATE KEY block. Fails open (False) on read errors.
+        Always inspects file content first so combined cert+key files named cert.pem are never skipped.
         """
         base_l = os.path.basename(path).lower()
-        if base_l in cls._PUBLIC_CERT_BUNDLE_NAMES:
-            return True
         try:
             file_size = os.path.getsize(path)
             with open(path, "rb") as fp:
@@ -1766,7 +1763,8 @@ class SensitivePaths:
             if b"PRIVATE KEY" in sample:
                 return False
             if (
-                b"BEGIN CERTIFICATE" in sample
+                base_l in cls._PUBLIC_CERT_BUNDLE_NAMES
+                or b"BEGIN CERTIFICATE" in sample
                 or b"BEGIN TRUSTED CERTIFICATE" in sample
                 or b"BEGIN X509 CERTIFICATE" in sample
                 or b"BEGIN PUBLIC KEY" in sample
@@ -1812,7 +1810,7 @@ class SensitivePaths:
         if in_temp and acl_level == "private" and ext_l in self._TEMP_LOW_SIGNAL_EXTS:
             return None
 
-        risk, category, note = self._classify_file(path, acl_level, acl_label, rdp_info=rdp_info)
+        risk, category, note = self._classify_file(path, acl_level, rdp_info=rdp_info)
         return {
             "target": path,
             "risk": risk,
@@ -1893,7 +1891,7 @@ class SensitivePaths:
                 matches = [p]
 
             for m in matches:
-                if not os.path.exists(m):
+                if not os.path.exists(m) or self._is_symlink_or_junction(m):
                     continue
                 if os.path.isdir(m):
                     results.extend(self._scan_target_directory(m))
@@ -2303,7 +2301,7 @@ class SuspiciousProcesses:
             return None
 
     @staticmethod
-    def get_module_anomalies(proc, sig_status="Unknown"):
+    def get_module_anomalies(proc):
         """
         Identify unusual DLL/module locations for a process.
 
@@ -2384,7 +2382,6 @@ class SuspiciousProcesses:
         MEM_COMMIT = 0x1000
         MEM_PRIVATE = 0x20000
 
-        PAGE_NOACCESS = 0x01
         PAGE_EXECUTE = 0x10
         PAGE_EXECUTE_READ = 0x20
         PAGE_EXECUTE_READWRITE = 0x40
@@ -2555,185 +2552,6 @@ class SuspiciousProcesses:
             return False
 
     @staticmethod
-    def _verify_msix_catalog_signature(exe_path):
-        """Verify an MSIX/WindowsApps binary atomically against its package AppxMetadata\\CodeIntegrity.cat via WinVerifyTrust."""
-        if not exe_path:
-            return False
-
-        try:
-            real_exe = os.path.realpath(exe_path)
-            if not os.path.isfile(real_exe):
-                return False
-
-            pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
-            winapps_root = os.path.realpath(os.path.join(pf, "WindowsApps"))
-            winapps_prefix = os.path.normcase(winapps_root) + os.sep
-            if not os.path.normcase(real_exe).startswith(winapps_prefix):
-                return False
-
-            rel = os.path.relpath(real_exe, winapps_root)
-            parts = rel.split(os.sep)
-            if len(parts) < 2 or not parts[0] or parts[0] in (".", ".."):
-                return False
-
-            pkg_root = os.path.join(winapps_root, parts[0])
-            cat_path = os.path.join(pkg_root, "AppxMetadata", "CodeIntegrity.cat")
-            if not os.path.isfile(cat_path):
-                return False
-
-            real_cat = os.path.realpath(cat_path)
-            if not os.path.normcase(real_cat).startswith(os.path.normcase(pkg_root) + os.sep):
-                return False
-
-            class _GUID(ctypes.Structure):
-                _fields_ = [
-                    ("Data1", wintypes.DWORD),
-                    ("Data2", wintypes.WORD),
-                    ("Data3", wintypes.WORD),
-                    ("Data4", ctypes.c_ubyte * 8),
-                ]
-
-            class _WINTRUST_CATALOG_INFO(ctypes.Structure):
-                _fields_ = [
-                    ("cbStruct", wintypes.DWORD),
-                    ("dwCatalogVersion", wintypes.DWORD),
-                    ("pcwszCatalogFilePath", wintypes.LPCWSTR),
-                    ("pcwszMemberTag", wintypes.LPCWSTR),
-                    ("pcwszMemberFilePath", wintypes.LPCWSTR),
-                    ("hMemberFile", wintypes.HANDLE),
-                    ("pbCalculatedFileHash", ctypes.POINTER(ctypes.c_ubyte)),
-                    ("cbCalculatedFileHash", wintypes.DWORD),
-                    ("pcCatalogContext", ctypes.c_void_p),
-                    ("hCatAdmin", wintypes.HANDLE),
-                ]
-
-            class _WTD_UNION(ctypes.Union):
-                _fields_ = [("pCatalog", ctypes.POINTER(_WINTRUST_CATALOG_INFO))]
-
-            class _WINTRUST_DATA(ctypes.Structure):
-                _fields_ = [
-                    ("cbStruct", wintypes.DWORD),
-                    ("pPolicyCallbackData", ctypes.c_void_p),
-                    ("pSIPClientData", ctypes.c_void_p),
-                    ("dwUIChoice", wintypes.DWORD),
-                    ("fdwRevocationChecks", wintypes.DWORD),
-                    ("dwUnionChoice", wintypes.DWORD),
-                    ("u", _WTD_UNION),
-                    ("dwStateAction", wintypes.DWORD),
-                    ("hWVTStateData", wintypes.HANDLE),
-                    ("pwszURLReference", wintypes.LPCWSTR),
-                    ("dwProvFlags", wintypes.DWORD),
-                    ("dwUIContext", wintypes.DWORD),
-                    ("pSignatureSettings", ctypes.c_void_p),
-                ]
-
-            # WINTRUST_ACTION_GENERIC_VERIFY_V2 {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
-            action_guid = _GUID(
-                0x00AAC56B,
-                0xCD44,
-                0x11D0,
-                (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE),
-            )
-
-            kernel32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
-            kernel32.CreateFileW.argtypes = [
-                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-            ]
-            kernel32.CreateFileW.restype = wintypes.HANDLE
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-
-            wintrust = ctypes.WinDLL(_system_exe("wintrust.dll"), use_last_error=True)
-            wintrust.CryptCATAdminAcquireContext2.argtypes = [
-                ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p,
-                wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD,
-            ]
-            wintrust.CryptCATAdminAcquireContext2.restype = wintypes.BOOL
-            wintrust.CryptCATAdminCalcHashFromFileHandle2.argtypes = [
-                wintypes.HANDLE, wintypes.HANDLE,
-                ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, wintypes.DWORD,
-            ]
-            wintrust.CryptCATAdminCalcHashFromFileHandle2.restype = wintypes.BOOL
-            wintrust.CryptCATAdminReleaseContext.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-            wintrust.CryptCATAdminReleaseContext.restype = wintypes.BOOL
-            wintrust.WinVerifyTrust.argtypes = [wintypes.HWND, ctypes.POINTER(_GUID), ctypes.c_void_p]
-            wintrust.WinVerifyTrust.restype = ctypes.c_long
-
-            invalid_handle = wintypes.HANDLE(-1).value
-            h_file = kernel32.CreateFileW(
-                real_exe,
-                0x80000000,  # GENERIC_READ
-                0x00000007,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-                None,
-                3,           # OPEN_EXISTING
-                0,
-                None,
-            )
-            if not h_file or h_file == invalid_handle:
-                return False
-
-            h_cat_admin = wintypes.HANDLE()
-            try:
-                if not wintrust.CryptCATAdminAcquireContext2(
-                    ctypes.byref(h_cat_admin), None, "SHA256", None, 0
-                ):
-                    return False
-
-                hash_len = wintypes.DWORD(0)
-                wintrust.CryptCATAdminCalcHashFromFileHandle2(
-                    h_cat_admin, h_file, ctypes.byref(hash_len), None, 0
-                )
-                if hash_len.value == 0 or hash_len.value > 128:
-                    return False
-
-                hash_buf = (ctypes.c_ubyte * hash_len.value)()
-                if not wintrust.CryptCATAdminCalcHashFromFileHandle2(
-                    h_cat_admin, h_file, ctypes.byref(hash_len), hash_buf, 0
-                ):
-                    return False
-
-                member_tag = "".join(f"{b:02X}" for b in hash_buf)
-
-                cat_info = _WINTRUST_CATALOG_INFO()
-                cat_info.cbStruct = ctypes.sizeof(_WINTRUST_CATALOG_INFO)
-                cat_info.pcwszCatalogFilePath = real_cat
-                cat_info.pcwszMemberTag = member_tag
-                cat_info.pcwszMemberFilePath = real_exe
-                cat_info.hMemberFile = h_file
-                cat_info.pbCalculatedFileHash = hash_buf
-                cat_info.cbCalculatedFileHash = hash_len.value
-                cat_info.hCatAdmin = h_cat_admin
-
-                def _verify_cat(revoke_checks):
-                    wtd = _WINTRUST_DATA()
-                    wtd.cbStruct = ctypes.sizeof(_WINTRUST_DATA)
-                    wtd.dwUIChoice = 2           # WTD_UI_NONE
-                    wtd.fdwRevocationChecks = revoke_checks
-                    wtd.dwUnionChoice = 2        # WTD_CHOICE_CATALOG
-                    wtd.u.pCatalog = ctypes.pointer(cat_info)
-                    wtd.dwStateAction = 1        # WTD_STATEACTION_VERIFY
-                    wtd.dwProvFlags = 0x00001000 # WTD_CACHE_ONLY_URL_RETRIEVAL
-                    try:
-                        return wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(wtd)) & 0xFFFFFFFF
-                    finally:
-                        wtd.dwStateAction = 2    # WTD_STATEACTION_CLOSE
-                        wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(wtd))
-
-                status = _verify_cat(1)          # WTD_REVOKE_WHOLECHAIN
-                if status in (0x800B010E, 0x80092012, 0x80092013):
-                    # Offline/uncached CRL: verify cryptographic hash & trusted chain without online revocation
-                    status = _verify_cat(0)      # WTD_REVOKE_NONE
-
-                return status == 0
-            finally:
-                if h_cat_admin.value:
-                    wintrust.CryptCATAdminReleaseContext(h_cat_admin, 0)
-                kernel32.CloseHandle(h_file)
-        except Exception:
-            return False
-
-    @staticmethod
     def _resolve_prefixes(prefixes):
         """Resolve canonical C:\\Windows / C:\\Program Files / C:\\ProgramData prefixes to runtime roots and normalize."""
         win_root = os.environ.get("SystemRoot") or r"C:\Windows"
@@ -2879,10 +2697,22 @@ class SuspiciousProcesses:
         s = cmd_str.strip()
         if not s:
             return ""
-        m = re.match(r'^(?:"([^"]+)"|\'([^\']+)\'|(.+?\.exe)(?=\s|$)|(\S+))', s, re.IGNORECASE)
-        if not m:
-            return ""
-        token = next((g for g in m.groups() if g), "").strip()
+        if s[0] in ('"', "'"):
+            q = s[0]
+            end_q = s.find(q, 1)
+            token = s[1:end_q].strip() if end_q > 1 else s[1:].strip()
+        else:
+            first_tok = s.split(None, 1)[0]
+            if first_tok.lower().endswith((".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".com")):
+                token = first_tok
+            else:
+                # Only allow spaces inside an unquoted Windows path prefix (avoid grabbing .exe from arguments)
+                m = re.match(
+                    r'^((?:[A-Za-z]:\\|\\\\|%[^%]+%\\|\\systemroot\\|system32\\)[^/"\'*?<>|\r\n]+?\.exe)(?=\s|$)',
+                    s,
+                    re.IGNORECASE,
+                )
+                token = m.group(1).strip() if m else first_tok
         return os.path.basename(token).lower() if token else ""
 
     @classmethod
@@ -3211,7 +3041,7 @@ class SuspiciousProcesses:
     })
 
     _PS_ENCODED_RE = re.compile(
-        r"(?i)(?:^|\s)[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+[\"']?([A-Za-z0-9+/=]{20,})[\"']?"
+        r"(?i)(?:^|\s)[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s+|:)[\"']?([A-Za-z0-9+/=]{20,})[\"']?"
     )
     _CARET_SPLIT_RE = re.compile(r"[A-Za-z]\^(?=[A-Za-z])")
     _BACKTICK_SPLIT_RE = re.compile(r"[A-Za-z]`(?=[A-Za-z])")
@@ -3236,10 +3066,21 @@ class SuspiciousProcesses:
         s = cmd_str.strip()
         if not s:
             return ""
-        m = re.match(r'^(?:"([^"]+)"|\'([^\']+)\'|(.+?\.exe)(?=\s|$)|(\S+))', s, re.IGNORECASE)
-        if not m:
-            return ""
-        token = next((g for g in m.groups() if g), "").strip()
+        if s[0] in ('"', "'"):
+            q = s[0]
+            end_q = s.find(q, 1)
+            token = s[1:end_q].strip() if end_q > 1 else s[1:].strip()
+        else:
+            first_tok = s.split(None, 1)[0]
+            if first_tok.lower().endswith((".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".com")):
+                token = first_tok
+            else:
+                m = re.match(
+                    r'^((?:[A-Za-z]:\\|\\\\|%[^%]+%\\|\\systemroot\\|system32\\)[^/"\'*?<>|\r\n]+?\.exe)(?=\s|$)',
+                    s,
+                    re.IGNORECASE,
+                )
+                token = m.group(1).strip() if m else first_tok
         if not token:
             return ""
         low = token.lower()
@@ -3669,7 +3510,7 @@ class SuspiciousProcesses:
                             dll_sig = "NotSigned"
                         elif code_u32 == 0x80096010:
                             dll_sig = "HashMismatch"
-                        elif code_u32 in (0x800B0109, 0x800B010A, 0x800B010C, 0x800B0111, 0x800B0101):
+                        elif code_u32 in (0x800B0109, 0x800B010A, 0x800B010C, 0x800B0111, 0x800B0101, 0x800B0004, 0x800B010B, 0x80092026):
                             dll_sig = "NotTrusted"
                         else:
                             dll_sig = "Unknown"
@@ -3700,25 +3541,28 @@ class SuspiciousProcesses:
             pad = (-len(b64_token)) % 4
             try:
                 raw_bytes = base64.b64decode(b64_token + ("=" * pad), validate=True)
-                decoded_text = ""
-                if len(raw_bytes) >= 2 and len(raw_bytes) % 2 == 0:
+                candidates = []
+                looks_utf16le = (
+                    len(raw_bytes) >= 2
+                    and len(raw_bytes) % 2 == 0
+                    and raw_bytes[1::2].count(0) >= max(1, len(raw_bytes) // 4)
+                )
+                decode_order = ("utf-16le", "utf-8") if looks_utf16le else ("utf-8", "utf-16le")
+                for enc in decode_order:
+                    if enc == "utf-16le" and (len(raw_bytes) < 2 or len(raw_bytes) % 2 != 0):
+                        continue
                     try:
-                        cand = raw_bytes.decode("utf-16le", errors="strict")
+                        cand = raw_bytes.decode(enc, errors="strict")
                         printable = sum(1 for ch in cand if ch.isprintable() or ch in "\r\n\t")
                         if cand and (printable / len(cand)) >= 0.85:
-                            decoded_text = cand
+                            candidates.append(cand)
+                            # Prefer the primary encoding once cleanly decoded
+                            if enc == decode_order[0]:
+                                break
                     except UnicodeDecodeError:
-                        decoded_text = ""
-                if not decoded_text:
-                    try:
-                        cand = raw_bytes.decode("utf-8", errors="strict")
-                        printable = sum(1 for ch in cand if ch.isprintable() or ch in "\r\n\t")
-                        if cand and (printable / len(cand)) >= 0.85:
-                            decoded_text = cand
-                    except UnicodeDecodeError:
-                        decoded_text = ""
-                if decoded_text:
-                    dec_low = decoded_text.lower()
+                        continue
+                if candidates:
+                    dec_low = candidates[0].lower()
                     decoded_hits = [
                         pat for pat, regex in compiled_cmd_patterns if regex.search(dec_low)
                     ]
@@ -3771,7 +3615,6 @@ class SuspiciousProcesses:
         application_prefixes = self._resolve_prefixes(APPLICATIONS_PATH_PREFIXES)
 
         results = []
-        total = 0
 
         # --- Connections cache ---
         try:
@@ -3924,14 +3767,15 @@ class SuspiciousProcesses:
 
         process_name_counts = {}
 
-        for proc in psutil.process_iter(['name']):
+        for proc in psutil.process_iter():
             try:
-                pname = (proc.info.get("name") or "").lower()
+                pinfo = proc.as_dict(attrs=["name"])
+                pname = (pinfo.get("name") or "").lower()
 
                 if pname:
                     process_name_counts[pname] = process_name_counts.get(pname, 0) + 1
 
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
                 continue
 
         # --- Scan running processes ---
@@ -3948,11 +3792,16 @@ class SuspiciousProcesses:
         except Exception:
             boot_grace = False
 
-        for proc in psutil.process_iter(['pid', 'ppid', 'name', 'cmdline']):
+        _bare_bin_pat_re = re.compile(r"^[a-z0-9._-]+$")
+        lolbin_stems = {strip_extension(lb) for lb in lolbins}
+
+        for proc in psutil.process_iter():
             try:
                 # Skip Secuditor's own process (and its PyInstaller bootloader parent when frozen)
                 if proc.pid == self_pid:
                     continue
+
+                proc.info = proc.as_dict(attrs=["pid", "ppid", "name", "cmdline"])
 
                 try:
                     raw_exe = proc.exe()
@@ -3962,17 +3811,18 @@ class SuspiciousProcesses:
                     else:
                         path = None
                         proc_path = None
-                except (psutil.AccessDenied, psutil.NoSuchProcess, FileNotFoundError):
+                except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess, FileNotFoundError, OSError):
                     path = None
                     proc_path = None
 
                 if is_frozen and proc.pid == parent_pid and self_path and proc_path == self_path:
                     continue
 
-                total += 1
                 pname = (proc.info.get("name") or "").lower()
-                raw_cmdline = " ".join(proc.info.get("cmdline") or [])
+                cmdline_list = proc.info.get("cmdline") or []
+                raw_cmdline = " ".join(cmdline_list)
                 cmdline = raw_cmdline.lower()
+                args_cmdline = " ".join(cmdline_list[1:]).lower() if len(cmdline_list) > 1 else ""
                 risk = 0
                 reasons = []
 
@@ -4024,11 +3874,18 @@ class SuspiciousProcesses:
                     pass
 
                 # --- Cmdline patterns ---
-                matched_cmd_patterns = [
-                    pat
-                    for pat, regex in compiled_cmd_patterns
-                    if regex.search(cmdline)
-                ]
+                # Match bare executable-name patterns (e.g. 'rundll32', 'curl') against args only
+                # so a LOLBin does not self-trigger on its own argv[0] while child-process chains still match.
+                pname_stem = strip_extension(pname)
+                matched_cmd_patterns = []
+                for pat, regex in compiled_cmd_patterns:
+                    pat_l = pat.lower()
+                    is_bare_bin = bool(_bare_bin_pat_re.fullmatch(pat_l)) and (
+                        pat_l in lolbin_stems or pat_l == pname_stem or pat_l == pname
+                    )
+                    target_str = args_cmdline if is_bare_bin else cmdline
+                    if target_str and regex.search(target_str):
+                        matched_cmd_patterns.append(pat)
 
                 if matched_cmd_patterns:
                     risk += 20
@@ -4280,7 +4137,7 @@ class SuspiciousProcesses:
                                         sig_status = "NotSigned"
                                     elif code_u32 == 0x80096010:
                                         sig_status = "HashMismatch"
-                                    elif code_u32 in (0x800B0109, 0x800B010A, 0x800B010C, 0x800B0111, 0x800B0101):
+                                    elif code_u32 in (0x800B0109, 0x800B010A, 0x800B010C, 0x800B0111, 0x800B0101, 0x800B0004, 0x800B010B, 0x80092026):
                                         sig_status = "NotTrusted"
                                     else:
                                         sig_status = "Unknown"
@@ -4425,7 +4282,7 @@ class SuspiciousProcesses:
                     # --- DLL / Module anomalies ---
                     if sig_status != "Valid":
                         try:
-                            module_anomalies = self.get_module_anomalies(proc, sig_status)
+                            module_anomalies = self.get_module_anomalies(proc)
 
                             if module_anomalies:
                                 risk += 10
@@ -4779,7 +4636,7 @@ class SuspiciousProcesses:
                         True,
                     ))
 
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
 
         # --- Deduplicate by name ---
@@ -5048,7 +4905,6 @@ class WebBrowserScanner:
                 "engine": "firefox",
                 "user_data": os.path.join(roaming_app, "Mozilla", "Firefox", "Profiles"),
                 "policy_key": r"SOFTWARE\Policies\Mozilla\Firefox",
-                "ext_reg_key": r"SOFTWARE\Mozilla\Firefox\Extensions",
                 "proc_names": {"firefox.exe"},
             },
             {
@@ -5083,12 +4939,13 @@ class WebBrowserScanner:
         """Map lowercase process image name -> set of insecure CLI flags observed on running browsers."""
         flags_by_proc = {}
         try:
-            for proc in psutil.process_iter(["name", "cmdline"]):
+            for proc in psutil.process_iter():
                 try:
-                    pname = (proc.info.get("name") or "").lower()
+                    pinfo = proc.as_dict(attrs=["name", "cmdline"])
+                    pname = (pinfo.get("name") or "").lower()
                     if not pname:
                         continue
-                    cmdline = proc.info.get("cmdline") or []
+                    cmdline = pinfo.get("cmdline") or []
                     if not cmdline:
                         continue
                     matched = set()
@@ -5099,7 +4956,7 @@ class WebBrowserScanner:
                                 matched.add(bad_flag)
                     if matched:
                         flags_by_proc.setdefault(pname, set()).update(matched)
-                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
                     continue
         except Exception:
             pass
@@ -5194,6 +5051,11 @@ class WebBrowserScanner:
         proc_flags = set()
         for pn in spec["proc_names"]:
             proc_flags.update(running_flags.get(pn, set()))
+
+        # Opera and Opera GX share identical SOFTWARE\Opera Software registry keys and opera.exe;
+        # require an existing user_data profile directory for shared-vendor Opera variants to avoid phantom entries.
+        if spec["name"] in ("Opera", "Opera GX") and not profiles:
+            return None
 
         if not profiles and not policies and not forced_exts and not proc_flags:
             return None
@@ -5350,7 +5212,18 @@ class WebBrowserScanner:
                 if not isinstance(entries, dict):
                     continue
                 for origin, rule in entries.items():
-                    if isinstance(rule, dict) and rule.get("setting") == 1:
+                    if not isinstance(rule, dict):
+                        continue
+                    setting = rule.get("setting")
+                    is_granted = (
+                        setting == 1
+                        or (
+                            key in ("usb_chooser_data", "serial_chooser_data")
+                            and isinstance(setting, dict)
+                            and (bool(setting["devices"]) if "devices" in setting else bool(setting))
+                        )
+                    )
+                    if is_granted:
                         perm_counts[label] = perm_counts.get(label, 0) + 1
                         if str(origin).lower().startswith("http://"):
                             http_perm_grants += 1
@@ -5409,9 +5282,10 @@ class WebBrowserScanner:
                 return prefs
             with open(file_path, "r", encoding="utf-8", errors="replace") as fp:
                 content = fp.read()
+            cleaned = re.sub(r"/\*.*?\*/", "", content, flags=re.DOTALL)
             for match in re.finditer(
-                r'user_pref\(\s*"([^"]+)"\s*,\s*(true|false|-?\d+|"[^"]*")\s*\)',
-                content,
+                r'(?m)^\s*user_pref\(\s*"([^"]+)"\s*,\s*(true|false|-?\d+|"[^"]*")\s*\)',
+                cleaned,
             ):
                 key, raw_val = match.group(1), match.group(2)
                 if raw_val == "true":
@@ -5706,18 +5580,14 @@ class WebBrowserScanner:
             priv_summary = " | ".join(b["privacy_notes"]) if b.get("privacy_notes") else "Default / Unknown"
 
             if has_att:
-                lines.append(
-                    f"   ├─ {'Unsigned / Non-Store':<{label_w}}: {cls._format_list_preview(b['unsigned_extensions'])}"
-                )
-                lines.append(
-                    f"   ├─ {'Suspicious Extensions':<{label_w}}: {cls._format_list_preview(b['suspicious_extensions'])}"
-                )
-                lines.append(
-                    f"   ├─ {'Insecure Config':<{label_w}}: {cls._format_list_preview(b['insecure_configs'])}"
-                )
-                lines.append(
-                    f"   ├─ {'Running Flags':<{label_w}}: {cls._format_list_preview(b['running_flags'])}"
-                )
+                for lbl_txt, raw_list in (
+                    ("Unsigned / Non-Store", b["unsigned_extensions"]),
+                    ("Suspicious Extensions", b["suspicious_extensions"]),
+                    ("Insecure Config", b["insecure_configs"]),
+                    ("Running Flags", b["running_flags"]),
+                ):
+                    val_txt = cls._format_list_preview(raw_list)
+                    lines.append(f"   ├─ {lbl_txt:<{label_w}}: {val_txt}")
                 lines.append(f"   ├─ {'Site Permissions':<{label_w}}: {perm_summary}")
                 lines.append(f"   └─ {'Privacy Settings':<{label_w}}: {priv_summary}")
             else:

@@ -158,6 +158,7 @@ def _configure_dark_ttk_styles(window, mode=None):
         style.theme_use("clam")
         style.configure("TFrame", background=p["bg_chrome"])
         style.configure("TLabel", background=p["bg_chrome"], foreground=p["fg_primary"], font=("Segoe UI", 9))
+        style.configure("StatusBold.TLabel", background=p["bg_chrome"], foreground=p["fg_primary"], font=("Segoe UI", 9, "bold"))
         style.configure(
             "TButton",
             background=p["bg_control"],
@@ -189,6 +190,46 @@ def _configure_dark_ttk_styles(window, mode=None):
             foreground=[("disabled", p["fg_muted"])],
             bordercolor=[("focus", p["fg_accent"])],
         )
+        style.configure(
+            "TCheckbutton",
+            background=p["bg_chrome"],
+            foreground=p["fg_primary"],
+            indicatorcolor=p["bg_surface"],
+            indicatorrelief="flat",
+            font=("Segoe UI", 9),
+        )
+        style.map(
+            "TCheckbutton",
+            background=[("active", p["bg_chrome"])],
+            foreground=[("disabled", p["fg_disabled"])],
+            indicatorcolor=[("selected", p["fg_accent"]), ("active", p["bg_hover"])],
+        )
+        style.configure(
+            "TCombobox",
+            fieldbackground=p["bg_surface"],
+            background=p["bg_control"],
+            foreground=p["fg_primary"],
+            arrowcolor=p["fg_primary"],
+            bordercolor=p["border"],
+            lightcolor=p["border"],
+            darkcolor=p["border"],
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", p["bg_surface"]), ("disabled", p["bg_disabled"])],
+            foreground=[("readonly", p["fg_primary"]), ("disabled", p["fg_muted"])],
+            selectbackground=[("readonly", p["bg_surface"])],
+            selectforeground=[("readonly", p["fg_primary"])],
+            bordercolor=[("focus", p["fg_accent"])],
+        )
+        # Ensure Combobox dropdown listbox matches active Dark/Light theme
+        try:
+            window.option_add("*TCombobox*Listbox.background", p["bg_surface"])
+            window.option_add("*TCombobox*Listbox.foreground", p["fg_primary"])
+            window.option_add("*TCombobox*Listbox.selectBackground", p["bg_select"])
+            window.option_add("*TCombobox*Listbox.selectForeground", p["fg_select"])
+        except tk.TclError:
+            pass
         style.configure("TSeparator", background=p["border"])
         style.configure(
             "Vertical.TScrollbar",
@@ -210,6 +251,19 @@ def _configure_dark_ttk_styles(window, mode=None):
             bordercolor=p["border"],
             lightcolor=p["fg_accent"],
             darkcolor=p["fg_accent"],
+        )
+        style.configure(
+            "Horizontal.TScrollbar",
+            background=p["bg_control"],
+            troughcolor=p["bg_surface"],
+            bordercolor=p["bg_surface"],
+            arrowcolor=p["fg_muted"],
+            lightcolor=p["bg_control"],
+            darkcolor=p["bg_control"],
+        )
+        style.map(
+            "Horizontal.TScrollbar",
+            background=[("active", p["bg_hover"]), ("pressed", p["bg_select"])],
         )
     except Exception:
         pass
@@ -236,7 +290,7 @@ from tkinter import ttk, filedialog, messagebox
 import psutil
 import requests
 import secuditor_loader
-from secuditor_loader import load_app_config, get_config_value
+from secuditor_loader import get_config_value
 
 # Sync initial theme mode from data/configuration.json (with safe 'light' fallback)
 set_theme_mode(get_config_value("app", "default_theme", "light"))
@@ -247,10 +301,14 @@ THREADS = 4
 REPEATS = 8
 
 # ======= LAN scanning configs =======
-# Default common ports to check quickly
-COMMON_PORTS_TCP = [20, 21, 22, 23, 79, 80, 389, 443, 445, 636, 989, 990, 1080, 1433, 1434, 1521, 2222, 2375, 2376, 2049, 5601, 3306, 3389, 5432, 5060, 5061, 5900, 5985, 5986, 6379, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9001, 9042, 10000, 10443, 27017, 30015]
+# Default common ports to check quickly (sorted, high-signal Windows/AD/LAN coverage)
+COMMON_PORTS_TCP = [
+    21, 22, 23, 53, 80, 88, 111, 389, 443, 445, 554, 631, 636, 990, 1080, 1433, 1521, 1883, 2049, 2222, 2375, 2376, 3268, 3269, 3306, 3389,
+    5000, 5060, 5061, 5432, 5601, 5900, 5985, 5986, 6379, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9001, 9100, 9200, 10000, 10443, 11211, 27017,
+]
 
-COMMON_PORTS_UDP = [53, 67, 68, 69, 111, 123, 137, 138, 161, 162, 500, 514, 520, 1900, 3478, 4500, 5353, 5683, 11211, 27015]
+# UDP ports: 67 (DHCP) is identified passively via Windows iphlpapi; all others use protocol-valid UDP_PROBES
+COMMON_PORTS_UDP = [53, 67, 69, 123, 137, 161, 520, 1434, 1900, 3478, 5353, 5683, 11211]
 
 # OS detection
 IS_WINDOWS = platform.system().lower().startswith("win")
@@ -779,6 +837,11 @@ def apply_tool_window_theme(win, mode):
                 )
             except tk.TclError:
                 pass
+        for cb in getattr(win, "_theme_callbacks", ()):
+            try:
+                cb(p, is_dark)
+            except Exception:
+                pass
         _apply_dark_titlebar(win, dark=is_dark)
     except tk.TclError:
         pass
@@ -796,9 +859,11 @@ def start_tool_theme_listener(win):
         return
 
     stream = getattr(stdin_obj, "buffer", stdin_obj)
+    theme_queue: "queue.Queue[str]" = queue.Queue()
+    state = {"job": None, "closed": False}
 
     def _reader():
-        while True:
+        while not state["closed"]:
             try:
                 raw = stream.readline()
             except Exception:
@@ -811,16 +876,61 @@ def start_tool_theme_listener(win):
                 if line.upper().startswith("THEME:"):
                     new_mode = line.split(":", 1)[1].strip().lower()
                     if new_mode in ("dark", "light"):
-                        win.after(0, lambda m=new_mode: apply_tool_window_theme(win, m))
-            except (tk.TclError, RuntimeError):
-                break
+                        theme_queue.put(new_mode)
             except Exception:
                 continue
+
+    def _poll_theme():
+        state["job"] = None
+        if state["closed"]:
+            return
+        try:
+            if not win.winfo_exists():
+                state["closed"] = True
+                return
+        except tk.TclError:
+            state["closed"] = True
+            return
+
+        latest_mode = None
+        while True:
+            try:
+                latest_mode = theme_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        if latest_mode in ("dark", "light"):
+            apply_tool_window_theme(win, latest_mode)
+
+        if not state["closed"]:
+            try:
+                if win.winfo_exists():
+                    state["job"] = win.after(150, _poll_theme)
+            except tk.TclError:
+                state["closed"] = True
+
+    def _on_destroy(event):
+        if event.widget is not win:
+            return
+        state["closed"] = True
+        if state["job"] is not None:
+            try:
+                win.after_cancel(state["job"])
+            except tk.TclError:
+                pass
+            state["job"] = None
+
+    try:
+        win.bind("<Destroy>", _on_destroy, add="+")
+        state["job"] = win.after(150, _poll_theme)
+    except tk.TclError:
+        state["closed"] = True
+        return
 
     threading.Thread(target=_reader, daemon=True, name="Tool-ThemeListener").start()
 
 
-def _create_scrolled_log_text(parent) -> tk.Text:
+def _create_scrolled_log_text(parent, height: int = 22, pady=10) -> tk.Text:
     p = _get_palette()
     outer = tk.Frame(
         parent,
@@ -830,7 +940,7 @@ def _create_scrolled_log_text(parent) -> tk.Text:
         highlightbackground=p["border"],
         highlightcolor=p["border"],
     )
-    outer.pack(fill="both", expand=True, padx=10, pady=10)
+    outer.pack(side="top", fill="both", expand=True, padx=10, pady=pady)
 
     log_frame = tk.Frame(outer, bg=p["bg_surface"], bd=0)
     log_frame.pack(fill="both", expand=True)
@@ -838,7 +948,7 @@ def _create_scrolled_log_text(parent) -> tk.Text:
     txt = tk.Text(
         log_frame,
         width=90,
-        height=22,
+        height=height,
         state="disabled",
         bg=p["bg_surface"],
         fg=p["fg_primary"],
@@ -951,38 +1061,6 @@ class _QueueTextLogHandler(logging.Handler):
         except Exception:
             pass
 
-class _TextWidgetLogHandler(logging.Handler):
-    def __init__(self, txt: tk.Text):
-        super().__init__()
-        self.txt = txt
-        self.setFormatter(logging.Formatter("%(message)s"))
-
-    def emit(self, record):
-        msg = self.format(record)
-
-        def append():
-            try:
-                if self.txt.winfo_exists():
-                    self.txt.config(state="normal")
-                    self.txt.insert("end", msg + "\n")
-                    self.txt.see("end")
-                    self.txt.config(state="disabled")
-            except (tk.TclError, RuntimeError):
-                pass
-
-        try:
-            if self.txt.winfo_exists():
-                self.txt.after(0, append)
-        except (tk.TclError, RuntimeError):
-            pass
-
-def _attach_text_log_handler(logger, txt: tk.Text, old_handler):
-    if old_handler:
-        logger.removeHandler(old_handler)
-    handler = _TextWidgetLogHandler(txt)
-    logger.addHandler(handler)
-    return handler
-
 def _close_logger_handlers(logger):
     if logger is None:
         return
@@ -1071,13 +1149,13 @@ class _EtwNetworkCapture:
         12: ("TCP", "CONNECT", "OUT", False),
         15: ("TCP", "ACCEPT", "IN", False),
         16: ("TCP", "RECONNECT", "OUT", False),
-        18: ("TCP", "RECV", "IN", False),
+        18: ("TCP", "COPY", "IN", False),
         26: ("TCP", "SEND", "OUT", True),
         27: ("TCP", "RECV", "IN", True),
         28: ("TCP", "CONNECT", "OUT", True),
         31: ("TCP", "ACCEPT", "IN", True),
         32: ("TCP", "RECONNECT", "OUT", True),
-        34: ("TCP", "RECV", "IN", True),
+        34: ("TCP", "COPY", "IN", True),
         42: ("UDP", "SEND", "OUT", False),
         43: ("UDP", "RECV", "IN", False),
         58: ("UDP", "SEND", "OUT", True),
@@ -1311,12 +1389,22 @@ class _EtwNetworkCapture:
         if meta is None:
             return None
         proto, action, direction, is_ipv6 = meta
+        seqnum = None
         try:
             if is_ipv6:
                 if len(raw) < 44:
                     return None
                 pid, size, daddr_b, saddr_b = struct.unpack_from("<II16s16s", raw, 0)
                 dport, sport = struct.unpack_from(">HH", raw, 40)
+                if proto == "TCP":
+                    if event_id == 26:
+                        seq_off = 52  # SEND: startime (4) + endtime (4) precede seqnum
+                    elif event_id in (28, 31):
+                        seq_off = 60  # CONNECT/ACCEPT: 16B TCP options precede seqnum
+                    else:
+                        seq_off = 44  # RECV / DISCONNECT / RETRANSMIT
+                    if len(raw) >= seq_off + 4:
+                        seqnum = struct.unpack_from("<I", raw, seq_off)[0]
                 r_ip = socket.inet_ntop(socket.AF_INET6, daddr_b)
                 l_ip = socket.inet_ntop(socket.AF_INET6, saddr_b)
             else:
@@ -1324,17 +1412,29 @@ class _EtwNetworkCapture:
                     return None
                 pid, size, daddr_b, saddr_b = struct.unpack_from("<II4s4s", raw, 0)
                 dport, sport = struct.unpack_from(">HH", raw, 16)
+                if proto == "TCP":
+                    if event_id == 10:
+                        seq_off = 28  # SEND: startime (4) + endtime (4) precede seqnum
+                    elif event_id in (12, 15):
+                        seq_off = 36  # CONNECT/ACCEPT: 16B TCP options precede seqnum
+                    else:
+                        seq_off = 20  # RECV / DISCONNECT / RETRANSMIT
+                    if len(raw) >= seq_off + 4:
+                        seqnum = struct.unpack_from("<I", raw, seq_off)[0]
                 r_ip = socket.inet_ntop(socket.AF_INET, daddr_b)
                 l_ip = socket.inet_ntop(socket.AF_INET, saddr_b)
         except Exception:
             return None
 
         return {
+            "event_id": int(event_id),
+            "ip_ver": "IPv6" if is_ipv6 else "IPv4",
             "pid": int(pid),
             "proto": proto,
             "action": action,
             "direction": direction,
             "size": int(size),
+            "seqnum": int(seqnum) if seqnum is not None else None,
             "l_ip": l_ip,
             "l_port": int(sport),
             "r_ip": r_ip,
@@ -1344,7 +1444,7 @@ class _EtwNetworkCapture:
     def __init__(self, on_event, stop_event: Optional[threading.Event] = None, session_name: Optional[str] = None):
         self._on_event = on_event
         self._stop_event = stop_event
-        self._session_name = session_name or f"SecuditorLite-NetFlow-{os.getpid()}"
+        self._session_name = session_name or f"SecuditorLite-NetFlow-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self._lock = threading.Lock()
         self._session_handle = 0
         self._trace_handle = 0
@@ -1494,13 +1594,29 @@ class _EtwNetworkCapture:
     def stop(self):
         """Idempotently close the trace consumer and stop the ETW session."""
         with self._lock:
+            was_registered = self._atexit_registered
+            self._atexit_registered = False
             if self._stopped and not self._trace_handle and not self._session_handle:
-                return
-            self._stopped = True
-            th = self._trace_handle
-            sh = self._session_handle
-            self._trace_handle = 0
-            self._session_handle = 0
+                th = 0
+                sh = 0
+                already_done = True
+            else:
+                self._stopped = True
+                th = self._trace_handle
+                sh = self._session_handle
+                self._trace_handle = 0
+                self._session_handle = 0
+                already_done = False
+
+        if was_registered:
+            try:
+                import atexit
+                atexit.unregister(self.stop)
+            except Exception:
+                pass
+
+        if already_done:
+            return
 
         try:
             st = self._ensure_structs()
@@ -1526,11 +1642,9 @@ class TrafficFlow:
         self.log_buffer = io.StringIO()
 
         self.logger = None
-        self.text_handler = None
 
         self.stop_event = None
         self.flow_thread = None
-        self.seen = set()
 
         self.NOISE_PORTS = {
             5353,
@@ -1541,14 +1655,51 @@ class TrafficFlow:
             139
         }
 
+    _PORT_SERVICES = {
+        21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 67: "DHCP",
+        80: "HTTP", 88: "Kerberos", 110: "POP3", 123: "NTP", 135: "RPC",
+        137: "NetBIOS", 139: "NetBIOS", 143: "IMAP", 161: "SNMP", 389: "LDAP",
+        443: "HTTPS", 445: "SMB", 465: "SMTPS", 554: "RTSP", 587: "SMTP",
+        631: "IPP", 636: "LDAPS", 993: "IMAPS", 995: "POP3S", 1080: "SOCKS",
+        1433: "MSSQL", 1521: "Oracle", 1883: "MQTT", 3306: "MySQL", 3389: "RDP",
+        5060: "SIP", 5432: "PostgreSQL", 5900: "VNC", 5985: "WinRM", 5986: "WinRM-S",
+        6379: "Redis", 8000: "HTTP-Alt", 8080: "HTTP-Alt", 8443: "HTTPS-Alt",
+        9050: "Tor-SOCKS", 9100: "JetDirect", 9200: "Elasticsearch", 11211: "Memcached",
+        27017: "MongoDB",
+    }
+
+    @staticmethod
+    def _format_bytes(num_bytes: int) -> str:
+        n = max(0, int(num_bytes or 0))
+        if n < 1024:
+            return f"{n} B"
+        if n < 1024 * 1024:
+            return f"{n / 1024.0:.1f} KB"
+        if n < 1024 * 1024 * 1024:
+            return f"{n / (1024.0 * 1024.0):.2f} MB"
+        return f"{n / (1024.0 * 1024.0 * 1024.0):.2f} GB"
+
+    @classmethod
+    def _service_label(cls, proto: str, l_port: Optional[int], r_port: Optional[int]) -> str:
+        svc = cls._PORT_SERVICES.get(r_port) or cls._PORT_SERVICES.get(l_port)
+        return f"{proto} ({svc})" if svc else proto
+
     # Helpers
-    def _get_process_name(self, pid):
+    def _get_process_meta(self, pid):
         if pid is None:
-            return "N/A"
+            return "N/A", "N/A"
+        if pid in (0, 4):
+            return "System", "Kernel / System"
         try:
-            return psutil.Process(pid).name()
+            proc = psutil.Process(pid)
+            name = proc.name() or "N/A"
+            try:
+                exe_path = proc.exe() or "Unavailable"
+            except Exception:
+                exe_path = "Access Denied / Unavailable"
+            return name, exe_path
         except Exception:
-            return "N/A"
+            return "N/A", "Unavailable"
 
     def _detect_direction(
         self,
@@ -1639,6 +1790,7 @@ class TrafficFlow:
         stop_event: Optional[threading.Event] = None,
         logger: Optional[logging.Logger] = None,
         local_subnet=None,
+        on_flow=None,
     ) -> bool:
         """
         Attempt real-time Windows Kernel ETW capture (Microsoft-Windows-Kernel-Network).
@@ -1647,26 +1799,40 @@ class TrafficFlow:
         if not IS_WINDOWS:
             return False
 
+        from datetime import datetime as _dt
+
         active_stop = stop_event if stop_event is not None else self.stop_event
         active_logger = logger if logger is not None else self.logger
         ports_set = set(ports) if ports else None
-        seen = set()
-        proc_name_cache = {}
+        seen_log = set()
+        flow_counters = {}
+        proc_meta_cache = {}
         proc_cache_ts = {}
 
-        def _cached_proc_name(pid):
+        # Snapshot host local IPv4/IPv6 addresses so ETW RECV/ACCEPT events can be
+        # reliably normalized to (local_ip:local_port, remote_ip:remote_port).
+        local_ips = set()
+        try:
+            for addrs in psutil.net_if_addrs().values():
+                for a in addrs:
+                    if a.family in (socket.AF_INET, socket.AF_INET6) and a.address:
+                        local_ips.add(a.address.split("%", 1)[0].lower())
+        except Exception:
+            pass
+
+        def _cached_proc_meta(pid):
             if not pid:
-                return "System"
+                return "System", "Kernel / System"
             now_m = time.monotonic()
-            if pid in proc_name_cache and (now_m - proc_cache_ts.get(pid, 0.0)) < 5.0:
-                return proc_name_cache[pid]
-            name = self._get_process_name(pid)
-            if len(proc_name_cache) > 2048:
-                proc_name_cache.clear()
+            if pid in proc_meta_cache and (now_m - proc_cache_ts.get(pid, 0.0)) < 5.0:
+                return proc_meta_cache[pid]
+            meta = self._get_process_meta(pid)
+            if len(proc_meta_cache) > 2048:
+                proc_meta_cache.clear()
                 proc_cache_ts.clear()
-            proc_name_cache[pid] = name
+            proc_meta_cache[pid] = meta
             proc_cache_ts[pid] = now_m
-            return name
+            return meta
 
         def _handle_event(evt):
             if active_stop is not None and active_stop.is_set():
@@ -1681,6 +1847,13 @@ class TrafficFlow:
             r_ip = evt["r_ip"]
             r_port = evt["r_port"]
             size = evt["size"]
+            ip_ver = evt.get("ip_ver", "IPv4")
+            event_id = evt.get("event_id")
+            seqnum = evt.get("seqnum")
+
+            # Normalize endpoints so l_ip:l_port is ALWAYS local and r_ip:r_port is ALWAYS remote
+            if local_ips and r_ip.lower() in local_ips and l_ip.lower() not in local_ips:
+                l_ip, l_port, r_ip, r_port = r_ip, r_port, l_ip, l_port
 
             # Port filter
             if ports_set and (l_port not in ports_set and r_port not in ports_set):
@@ -1690,34 +1863,90 @@ class TrafficFlow:
             if self._is_noise_ip_or_port(r_ip, l_port, r_port):
                 return
 
-            # Distinguish LAN vs OUT/IN
+            # Distinguish LAN vs OUT/IN (keep IN direction explicit for reply nesting)
+            is_lan = False
             try:
                 r_obj = ipaddress.ip_address(r_ip)
                 if local_subnet is not None and r_obj.version == 4 and r_obj in local_subnet:
-                    disp_dir = "LAN"
-                else:
-                    disp_dir = direction
+                    is_lan = True
             except ValueError:
-                disp_dir = direction
+                pass
+            disp_dir = "IN" if direction == "IN" else ("LAN" if is_lan else direction)
 
-            # Deduplicate per 5-tuple + direction so high-rate streams don't flood the UI
-            key = (pid, proto, disp_dir, l_ip, l_port, r_ip, r_port)
-            if key in seen:
-                return
-            seen.add(key)
-            if len(seen) > 5000:
-                seen.clear()
+            now_m = time.monotonic()
+            ts_str = _dt.now().strftime("%H:%M:%S.%f")[:-3]
+            proc_name, proc_path = _cached_proc_meta(pid)
 
-            proc_name = _cached_proc_name(pid)
-            src = f"{l_ip}:{l_port}"
-            dst = f"{r_ip}:{r_port}"
-            if disp_dir == "IN":
-                src, dst = dst, src
+            # Log first observation per 4-tuple + direction to text logger
+            log_key = (proto, disp_dir, l_ip, l_port, r_ip, r_port)
+            is_new_dir = log_key not in seen_log
+            if is_new_dir:
+                seen_log.add(log_key)
+                if len(seen_log) > 5000:
+                    seen_log.clear()
+                src = f"{l_ip}:{l_port}"
+                dst = f"{r_ip}:{r_port}"
+                if disp_dir == "IN":
+                    src, dst = dst, src
+                detail = f"{action}, {size}B" if size > 0 else action
+                active_logger.info(
+                    f"[FLOW] {proto} {disp_dir} {proc_name} {src} → {dst} ({detail})"
+                )
 
-            detail = f"{action}, {size}B" if size > 0 else action
-            active_logger.info(
-                f"[FLOW] {proto} {disp_dir} {proc_name} {src} → {dst} ({detail})"
-            )
+            # Accumulate per-4-tuple+direction counters (without PID so kernel DPC RECV pid=0 pairs with OUT)
+            if on_flow is not None:
+                c_key = (proto, disp_dir, l_ip, l_port, r_ip, r_port)
+                st = flow_counters.get(c_key)
+                if st is None:
+                    if len(flow_counters) > 6000:
+                        flow_counters.clear()
+                    st = {
+                        "pkts": 0,
+                        "bytes": 0,
+                        "first_ts": ts_str,
+                        "last_emit": 0.0,
+                        "actions": set(),
+                        "has_pid": False,
+                    }
+                    flow_counters[c_key] = st
+                # TcpIpCopy (ID 18/34) echoes bytes already counted by TcpIpRecv (ID 11/27);
+                # count it only if RECV has not been observed yet, while still allowing PID attribution.
+                if action != "COPY" or "RECV" not in st["actions"]:
+                    st["pkts"] += 1
+                    st["bytes"] += max(0, int(size or 0))
+                if action != "COPY" or not st["actions"]:
+                    st["actions"].add("RECV" if action == "COPY" else action)
+
+                got_new_pid = (not st["has_pid"]) and (pid not in (None, 0))
+                if got_new_pid:
+                    st["has_pid"] = True
+
+                if is_new_dir or got_new_pid or (now_m - st["last_emit"]) >= 0.25:
+                    st["last_emit"] = now_m
+                    on_flow({
+                        "mode": "ETW",
+                        "flow_key": (proto, l_ip, l_port, r_ip, r_port),
+                        "pid": pid,
+                        "proc_name": proc_name,
+                        "proc_path": proc_path,
+                        "proto": proto,
+                        "ip_ver": ip_ver,
+                        "direction": disp_dir,
+                        "is_lan": is_lan,
+                        "l_ip": l_ip,
+                        "l_port": l_port,
+                        "r_ip": r_ip,
+                        "r_port": r_port,
+                        "action": "/".join(sorted(st["actions"])),
+                        "last_action": action,
+                        "event_id": event_id,
+                        "seqnum": seqnum,
+                        "pkts": st["pkts"],
+                        "bytes": st["bytes"],
+                        "first_ts": st["first_ts"],
+                        "last_ts": ts_str,
+                        "state": "ACTIVE",
+                    })
 
         capture = _EtwNetworkCapture(on_event=_handle_event, stop_event=active_stop)
         try:
@@ -1743,13 +1972,21 @@ class TrafficFlow:
                 if active_stop is not None and active_stop.is_set():
                     capture.stop()
                     return
-                if timeout > 0 and (time.monotonic() - start_t) >= timeout:
-                    active_logger.info("Traffic flow timeout reached.")
-                    if active_stop is not None:
-                        active_stop.set()
-                    capture.stop()
-                    return
-                proc_done.wait(0.25)
+                if timeout > 0:
+                    remaining = timeout - (time.monotonic() - start_t)
+                    if remaining <= 0:
+                        active_logger.info("Traffic flow timeout reached.")
+                        if active_stop is not None:
+                            active_stop.set()
+                        capture.stop()
+                        return
+                    wait_s = min(0.25, remaining)
+                else:
+                    wait_s = 0.25
+                if active_stop is not None:
+                    active_stop.wait(wait_s)
+                else:
+                    proc_done.wait(wait_s)
 
         watcher = threading.Thread(target=_watcher, daemon=True, name="TrafficFlow-ETW-Watcher")
         watcher.start()
@@ -1758,8 +1995,8 @@ class TrafficFlow:
         except Exception as e:
             active_logger.error(f"[Kernel ETW Error] {e}")
         finally:
-            proc_done.set()
             capture.stop()
+            proc_done.set()
             active_logger.info("=== Traffic flow stopped ===")
 
         return True
@@ -1772,7 +2009,10 @@ class TrafficFlow:
         skip_time_wait: bool = True,
         stop_event: Optional[threading.Event] = None,
         logger: Optional[logging.Logger] = None,
+        on_flow=None,
+        on_mode=None,
     ):
+        from datetime import datetime as _dt
 
         active_stop = stop_event if stop_event is not None else self.stop_event
         active_logger = logger if logger is not None else self.logger
@@ -1784,15 +2024,20 @@ class TrafficFlow:
         local_subnet = guess_subnet(local_ip, 24)
 
         # Try Kernel ETW first on Windows (instant, captures short-lived flows & stateless UDP)
+        if on_mode is not None:
+            on_mode("Kernel ETW")
         if self._inspect_connections_etw(
             ports=ports,
             timeout=timeout,
             stop_event=active_stop,
             logger=active_logger,
             local_subnet=local_subnet,
+            on_flow=on_flow,
         ):
             return
 
+        if on_mode is not None:
+            on_mode("User-mode polling (Run as Admin for Kernel ETW)")
         active_logger.info("")
         if IS_WINDOWS:
             active_logger.info(
@@ -1904,9 +2149,7 @@ class TrafficFlow:
                     seen.add(key)
 
                     # Process
-                    proc_name = self._get_process_name(
-                        conn.pid
-                    )
+                    proc_name, proc_path = self._get_process_meta(conn.pid)
 
                     # Direction
                     if conn.status == "LISTEN":
@@ -1945,6 +2188,34 @@ class TrafficFlow:
                         f"({conn.status})"
                     )
 
+                    if on_flow is not None:
+                        ts_str = _dt.now().strftime("%H:%M:%S.%f")[:-3]
+                        ip_ver = "IPv6" if ":" in str(l_ip) else "IPv4"
+                        on_flow({
+                            "mode": "psutil",
+                            "flow_key": (proto, l_ip, l_port, r_ip or "*", r_port or 0),
+                            "pid": conn.pid,
+                            "proc_name": proc_name,
+                            "proc_path": proc_path,
+                            "proto": proto,
+                            "ip_ver": ip_ver,
+                            "direction": direction,
+                            "is_lan": direction == "LAN",
+                            "l_ip": l_ip,
+                            "l_port": l_port,
+                            "r_ip": r_ip,
+                            "r_port": r_port,
+                            "action": conn.status or "ACTIVE",
+                            "last_action": conn.status or "ACTIVE",
+                            "event_id": None,
+                            "seqnum": None,
+                            "pkts": 0,
+                            "bytes": 0,
+                            "first_ts": ts_str,
+                            "last_ts": ts_str,
+                            "state": conn.status or "NONE",
+                        })
+
                 # Memory cleanup
                 if len(seen) > 5000:
                     seen.clear()
@@ -1981,7 +2252,9 @@ class TrafficFlow:
 
         if _bring_window_to_front(self.traflow_win):
             return self.traflow_win
-        self.traflow_win = _create_centered_tool_window(self.parent, "Traffic Flow", parent_geom=parent_geom)
+        self.traflow_win = _create_centered_tool_window(
+            self.parent, "Traffic Flow", width=1024, height=540, parent_geom=parent_geom
+        )
         traflow_win = self.traflow_win
 
         # Signal any previous window's worker to stop without blocking the new session
@@ -2003,13 +2276,9 @@ class TrafficFlow:
         self.logger = win_logger
 
         ui_queue: "queue.Queue" = queue.Queue()
-        win_text_handler = _QueueTextLogHandler(ui_queue)
-        win_logger.addHandler(win_text_handler)
-        self.text_handler = win_text_handler
 
         win_stop_event = threading.Event()
         self.stop_event = win_stop_event
-        self.seen = set()
 
         win_state = {
             "thread": None,
@@ -2017,6 +2286,7 @@ class TrafficFlow:
             "run_id": 0,
             "closed": False,
             "poll_job": None,
+            "max_rows": 2000,
         }
 
         # Status
@@ -2024,154 +2294,551 @@ class TrafficFlow:
 
         ttk.Label(
             traflow_win,
-            textvariable=status_var
-        ).pack(pady=(10, 5))
+            textvariable=status_var,
+            style="StatusBold.TLabel",
+        ).pack(side="top", pady=(10, 5))
 
-        # Log window
-        txt = _create_scrolled_log_text(traflow_win)
+        # Reserve bottom controls (buttons + port filter) before expanding the log area
+        # so buttons are never clipped at the bottom of the 500px window.
+        buttons = ttk.Frame(traflow_win)
+        buttons.pack(side="bottom", pady=(4, 10))
 
-        win_logger.info(
-            "Secuditor Traffic Flow Log"
-        )
-
-        # Port filter
         port_frame = ttk.Frame(traflow_win)
-        port_frame.pack(
-            pady=(0, 5)
-        )
+        port_frame.pack(side="bottom", pady=(2, 4))
 
-        ttk.Label(
-            port_frame,
-            text="Ports:"
-        ).pack(
-            side="left",
-            padx=(0, 5)
-        )
+        ttk.Label(port_frame, text="Ports:").pack(side="left", padx=(0, 5))
 
         port_var = tk.StringVar()
-
-        port_entry = ttk.Entry(
-            port_frame,
-            textvariable=port_var,
-            width=30
-        )
-
-        port_entry.pack(
-            side="left"
-        )
+        port_entry = ttk.Entry(port_frame, textvariable=port_var, width=30)
+        port_entry.pack(side="left")
 
         ttk.Label(
             port_frame,
             text="(e.g. 443, 80, 22 | default: All Ports)"
-        ).pack(
-            side="left",
-            padx=(5, 0)
+        ).pack(side="left", padx=(5, 0))
+
+        # Interactive monospace Flow Log (uses default TkFixedFont, matching other tool windows)
+        p = _get_palette()
+        outer = tk.Frame(
+            traflow_win,
+            bg=p["border"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            highlightcolor=p["border"],
         )
+        outer.pack(side="top", fill="both", expand=True, padx=10, pady=(4, 6))
+
+        text_frame = tk.Frame(outer, bg=p["bg_surface"], bd=0)
+        text_frame.pack(fill="both", expand=True)
+
+        txt = tk.Text(
+            text_frame,
+            width=90,
+            height=18,
+            wrap="none",
+            bg=p["bg_surface"],
+            fg=p["fg_primary"],
+            insertbackground=p["fg_primary"],
+            selectbackground=p["bg_select"],
+            selectforeground=p["fg_select"],
+            bd=0,
+            highlightthickness=0,
+            padx=6,
+            pady=4,
+            state="disabled",
+        )
+        v_scroll = ttk.Scrollbar(text_frame, orient="vertical", command=txt.yview, style="Vertical.TScrollbar")
+        h_scroll = ttk.Scrollbar(text_frame, orient="horizontal", command=txt.xview, style="Horizontal.TScrollbar")
+        txt.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
+
+        txt.grid(row=0, column=0, sticky="nsew")
+        v_scroll.grid(row=0, column=1, sticky="ns")
+        h_scroll.grid(row=1, column=0, sticky="ew")
+        text_frame.grid_rowconfigure(0, weight=1)
+        text_frame.grid_columnconfigure(0, weight=1)
+
+        # Flow state indexed by 4-tuple: flow_key -> dict(...)
+        flow_nodes: Dict[tuple, dict] = {}
+        fid_to_key: Dict[int, tuple] = {}
+        next_fid = [1]
+        session_meta = {"interface": "N/A", "local": "N/A", "subnet": "N/A", "ports": "All", "mode": "Ready"}
+
+        _TABLE_HEADER = (
+            f"  {'Dir':<5} {'Proto':<6} {'Process':<17} {'Source → Destination':<42}  Summary\n"
+            f"  {'─' * 99}\n"
+        )
+
+        def _reset_text_header():
+            txt.config(state="normal")
+            for tag in list(txt.tag_names()):
+                if tag.startswith("blk_"):
+                    try:
+                        txt.tag_delete(tag)
+                    except tk.TclError:
+                        pass
+            txt.delete("1.0", "end")
+            txt.insert("1.0", _TABLE_HEADER, ("table_hdr",))
+            txt.config(state="disabled")
+
+        def _apply_flow_tags(pal, is_dark):
+            try:
+                if is_dark:
+                    txt.tag_configure("table_hdr", foreground="#8B949E")
+                    txt.tag_configure("flow_toggle", foreground="#58A6FF")
+                    txt.tag_configure("out", foreground="#E6EDF3")
+                    txt.tag_configure("lan", foreground="#3FB950")
+                    txt.tag_configure("in_reply", foreground="#58A6FF")
+                    txt.tag_configure("in_unsolicited", foreground="#F85149")
+                    txt.tag_configure("header", foreground="#8B949E")
+                    txt.tag_configure("other", foreground="#D29922")
+                else:
+                    txt.tag_configure("table_hdr", foreground="#374151")
+                    txt.tag_configure("flow_toggle", foreground="#1D4ED8")
+                    txt.tag_configure("out", foreground="#111827")
+                    txt.tag_configure("lan", foreground="#15803D")
+                    txt.tag_configure("in_reply", foreground="#1D4ED8")
+                    txt.tag_configure("in_unsolicited", foreground="#B91C1C")
+                    txt.tag_configure("header", foreground="#4B5563")
+                    txt.tag_configure("other", foreground="#92400E")
+            except tk.TclError:
+                pass
+
+        def _build_flow_segments(node: dict, expanded: bool):
+            """Return list of (text, tags_tuple) segments matching the exact monospace tree layout."""
+            fid_tag = f"blk_{node['fid']}"
+            p_dir = node["parent_dir"]
+            proto = node["proto"]
+            proc_name = (node.get("proc_name") or "N/A")[:17]
+            l_ip, l_port = node["l_ip"], node["l_port"]
+            r_ip, r_port = node["r_ip"], node["r_port"]
+            mode = node.get("mode", "ETW")
+            src_out = f"{l_ip}:{l_port}"
+            dst_out = f"{r_ip}:{r_port}" if r_ip else "*:*"
+            src_in = f"{r_ip}:{r_port}" if r_ip else "*:*"
+            dst_in = f"{l_ip}:{l_port}"
+
+            marker = "[-]" if expanded else "[+]"
+
+            if p_dir == "IN":
+                endpoints = f"{src_in} → {dst_in}"
+                row_tag = "in_unsolicited"
+                if node["rx_bytes"] > 0:
+                    summary = f"IN (Unsolicited) {self._format_bytes(node['rx_bytes'])}"
+                else:
+                    summary = "IN (Unsolicited)"
+            elif p_dir in ("OUT", "LAN"):
+                endpoints = f"{src_out} → {dst_out}"
+                row_tag = "lan" if p_dir == "LAN" else "out"
+                if mode == "ETW":
+                    tx_str = self._format_bytes(node["tx_bytes"])
+                    if node["rx_pkts"] > 0:
+                        summary = f"{p_dir} {tx_str:<8} | IN {self._format_bytes(node['rx_bytes'])}"
+                    else:
+                        summary = f"{p_dir} {tx_str}"
+                else:
+                    summary = f"{p_dir} ({node.get('tx_state', 'ESTABLISHED')})"
+            else:
+                endpoints = f"{src_out} → {dst_out}"
+                row_tag = "other"
+                summary = f"{p_dir} ({node.get('tx_state', 'ACTIVE')})"
+
+            segs = [
+                ("  ", (fid_tag, "flow_parent", row_tag)),
+                (marker, (fid_tag, "flow_toggle", "flow_parent")),
+                (
+                    f"   {proto:<6} {proc_name:<17} {endpoints:<42}  {summary}\n",
+                    (fid_tag, "flow_parent", row_tag),
+                ),
+            ]
+
+            if not expanded:
+                return segs
+
+            has_in_child = (p_dir in ("OUT", "LAN") and node["rx_pkts"] > 0)
+            branch_top = "├─" if has_in_child else "└─"
+            branch_mid = "│ " if has_in_child else "  "
+
+            ip_ver = node.get("ip_ver", "IPv4")
+            svc = self._service_label(proto, l_port, r_port)
+            pid_disp = node.get("pid") if node.get("pid") is not None else "N/A"
+            action_str = node.get("tx_action") if p_dir in ("OUT", "LAN") else node.get("in_action")
+            state_str = node.get("tx_state") or "ACTIVE"
+            hdr1_parts = [f"{ip_ver} / {svc}", f"State: {state_str}"]
+            if mode == "ETW":
+                hdr1_parts.append(f"ETW: {action_str or 'ACTIVE'}")
+                if node.get("tx_seqnum") is not None and p_dir in ("OUT", "LAN"):
+                    hdr1_parts.append(f"Seq: 0x{node['tx_seqnum']:08X}")
+            hdr1_parts.append(f"PID: {pid_disp}")
+
+            if mode == "ETW":
+                if p_dir in ("OUT", "LAN"):
+                    cnt_str = f"TX: {node['tx_pkts']} pkts ({node['tx_bytes']:,} B)"
+                else:
+                    cnt_str = f"RX: {node['rx_pkts']} pkts ({node['rx_bytes']:,} B)"
+            else:
+                cnt_str = f"Mode: {mode}"
+
+            segs.append((
+                f"        {branch_top} [HEADER]  {' | '.join(hdr1_parts)}\n",
+                (fid_tag, "header"),
+            ))
+            segs.append((
+                f"        {branch_mid}           Path: {node.get('proc_path') or 'Unavailable'}\n",
+                (fid_tag, "header"),
+            ))
+            segs.append((
+                f"        {branch_mid}           Flow: First {node['first_ts']}  Last {node['last_ts']}  |  {cnt_str}\n",
+                (fid_tag, "header"),
+            ))
+
+            if has_in_child:
+                in_act = node.get("in_last_action") or "Recv"
+                in_pkts = node["rx_pkts"]
+                in_sum = f"{in_act}, {in_pkts} pkt{'s' if in_pkts != 1 else ''} ({self._format_bytes(node['rx_bytes'])})"
+                segs.append((
+                    f"        └─ [IN]      {src_in + ' → ' + dst_in:<54}  {in_sum}\n",
+                    (fid_tag, "in_reply"),
+                ))
+                in_hdr_parts = [f"{ip_ver} / {proto}"]
+                ev_id = node.get("in_event_id")
+                ev_str = f"{in_act} (Event {ev_id})" if ev_id is not None else in_act
+                in_hdr_parts.append(f"ETW: {ev_str}")
+                if node.get("in_seqnum") is not None:
+                    in_hdr_parts.append(f"Seq: 0x{node['in_seqnum']:08X}")
+                in_hdr_parts.append(f"Last: {node.get('in_last_ts') or node['last_ts']}")
+                segs.append((
+                    f"           └─ [HEADER]  {' | '.join(in_hdr_parts)}\n",
+                    (fid_tag, "header"),
+                ))
+
+            # Subtle blank breathing line after expanded block
+            segs.append(("\n", (fid_tag, "header")))
+            return segs
+
+        def _render_flow_block(flow_key: tuple, is_new: bool = False):
+            node = flow_nodes.get(flow_key)
+            if node is None:
+                return
+            fid_tag = f"blk_{node['fid']}"
+            try:
+                y_top, y_bot = txt.yview()
+                at_bottom = y_bot >= 0.995
+            except tk.TclError:
+                return
+
+            txt.config(state="normal")
+            try:
+                rng = txt.tag_ranges(fid_tag)
+                if rng:
+                    start_idx, end_idx = rng[0], rng[-1]
+                    txt.delete(start_idx, end_idx)
+                    insert_idx = start_idx
+                else:
+                    insert_idx = "end-1c"
+
+                cur = insert_idx
+                for chunk, tags in _build_flow_segments(node, node["expanded"]):
+                    txt.insert(cur, chunk, tags)
+                    cur = txt.index(f"{cur}+{len(chunk)}c")
+            finally:
+                txt.config(state="disabled")
+
+            if is_new and at_bottom:
+                txt.see("end")
+            else:
+                txt.yview_moveto(y_top)
+
+        def _fid_at_event(event) -> Optional[int]:
+            try:
+                idx = txt.index(f"@{event.x},{event.y}")
+                for t in txt.tag_names(idx):
+                    if t.startswith("blk_"):
+                        return int(t[4:])
+            except Exception:
+                pass
+            return None
+
+        def _toggle_flow_event(event):
+            fid = _fid_at_event(event)
+            if fid is None:
+                return None
+            fkey = fid_to_key.get(fid)
+            if fkey is None or fkey not in flow_nodes:
+                return None
+            flow_nodes[fkey]["expanded"] = not flow_nodes[fkey]["expanded"]
+            _render_flow_block(fkey, is_new=False)
+            return "break"
+
+        txt.tag_bind("flow_toggle", "<Button-1>", _toggle_flow_event)
+        txt.tag_bind("flow_toggle", "<Enter>", lambda _e: txt.config(cursor="hand2"))
+        txt.tag_bind("flow_toggle", "<Leave>", lambda _e: txt.config(cursor=""))
+        txt.tag_bind("flow_parent", "<Double-Button-1>", _toggle_flow_event)
+
+        def _set_all_open(opened: bool):
+            if not flow_nodes:
+                return
+            try:
+                y_top = txt.yview()[0]
+            except tk.TclError:
+                y_top = 0.0
+            txt.config(state="normal")
+            try:
+                txt.delete("1.0", "end")
+                txt.insert("1.0", _TABLE_HEADER, ("table_hdr",))
+                for node in flow_nodes.values():
+                    node["expanded"] = opened
+                    for chunk, tags in _build_flow_segments(node, opened):
+                        txt.insert("end-1c", chunk, tags)
+            finally:
+                txt.config(state="disabled")
+            txt.yview_moveto(y_top)
+
+        def _copy_selection():
+            try:
+                if txt.tag_ranges("sel"):
+                    content = txt.get("sel.first", "sel.last")
+                else:
+                    content = txt.get("1.0", "end-1c")
+                traflow_win.clipboard_clear()
+                traflow_win.clipboard_append(content)
+            except tk.TclError:
+                pass
+
+        def _select_all(_event=None):
+            try:
+                txt.configure(state="normal")
+                txt.tag_add("sel", "1.0", "end-1c")
+                txt.configure(state="disabled")
+                txt.focus_set()
+            except tk.TclError:
+                pass
+            return "break"
+
+        ctx_menu = tk.Menu(
+            traflow_win,
+            tearoff=0,
+            bg=p["bg_control"],
+            fg=p["fg_primary"],
+            activebackground=p["bg_select"],
+            activeforeground=p["fg_select"],
+            bd=0,
+        )
+        ctx_menu.add_command(label="Copy", command=_copy_selection)
+        ctx_menu.add_command(label="Select All", command=_select_all)
+        ctx_menu.add_separator()
+        ctx_menu.add_command(label="Expand All", command=lambda: _set_all_open(True))
+        ctx_menu.add_command(label="Collapse All", command=lambda: _set_all_open(False))
+
+        def _show_ctx_menu(event):
+            try:
+                ctx_menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                ctx_menu.grab_release()
+
+        txt.bind("<Button-3>", _show_ctx_menu)
+        txt.bind("<Control-a>", _select_all)
+        txt.bind("<Control-A>", _select_all)
+
+        if not hasattr(traflow_win, "_theme_log_parts"):
+            traflow_win._theme_log_parts = []
+        traflow_win._theme_log_parts.append((outer, text_frame, txt, ctx_menu))
+        if not hasattr(traflow_win, "_theme_callbacks"):
+            traflow_win._theme_callbacks = []
+        traflow_win._theme_callbacks.append(_apply_flow_tags)
+        _apply_flow_tags(p, get_theme_mode() == "dark")
+        _reset_text_header()
+
+        def _upsert_flow_event(evt: dict):
+            flow_key = evt["flow_key"]
+            direction = evt["direction"]
+            proto = evt["proto"]
+            ip_ver = evt.get("ip_ver", "IPv4")
+            pid = evt.get("pid")
+            proc_name = evt.get("proc_name", "N/A")
+            proc_path = evt.get("proc_path", "Unavailable")
+            l_ip = evt.get("l_ip", "")
+            l_port = evt.get("l_port", 0)
+            r_ip = evt.get("r_ip")
+            r_port = evt.get("r_port")
+            action = evt.get("action", "ACTIVE")
+            last_action = evt.get("last_action", action)
+            event_id = evt.get("event_id")
+            seqnum = evt.get("seqnum")
+            pkts = int(evt.get("pkts", 0) or 0)
+            nbytes = int(evt.get("bytes", 0) or 0)
+            first_ts = evt.get("first_ts", "")
+            last_ts = evt.get("last_ts", "")
+            state = evt.get("state", "ACTIVE")
+            mode = evt.get("mode", "ETW")
+
+            existing = flow_nodes.get(flow_key)
+
+            # Case 1: IN reply matching an existing OUT or LAN parent flow -> attach/update nested IN
+            if direction == "IN" and existing is not None and existing["parent_dir"] in ("OUT", "LAN"):
+                existing["rx_pkts"] = pkts
+                existing["rx_bytes"] = nbytes
+                existing["in_action"] = action
+                existing["in_last_action"] = last_action
+                existing["in_event_id"] = event_id
+                if seqnum is not None:
+                    existing["in_seqnum"] = seqnum
+                existing["in_last_ts"] = last_ts
+                existing["last_ts"] = last_ts
+                if pid not in (None, 0) and existing.get("pid") in (None, 0):
+                    existing["pid"] = pid
+                    existing["proc_name"] = proc_name
+                    existing["proc_path"] = proc_path
+                _render_flow_block(flow_key, is_new=False)
+                return
+
+            # Case 1b: OUT/LAN arrives after earlier IN (RECV) on pre-existing open socket -> promote parent & keep IN nested
+            # (Do NOT promote genuine server-side ACCEPT connections, including combined ACCEPT/RECV actions.)
+            if (
+                direction in ("OUT", "LAN")
+                and existing is not None
+                and existing["parent_dir"] == "IN"
+                and "ACCEPT" not in str(existing.get("in_action") or "").upper().split("/")
+            ):
+                existing["parent_dir"] = direction
+                existing["tx_pkts"] = pkts
+                existing["tx_bytes"] = nbytes
+                existing["tx_state"] = state
+                existing["tx_action"] = action
+                if seqnum is not None:
+                    existing["tx_seqnum"] = seqnum
+                if not existing.get("first_ts"):
+                    existing["first_ts"] = first_ts
+                existing["last_ts"] = last_ts
+                if pid not in (None, 0):
+                    existing["pid"] = pid
+                    existing["proc_name"] = proc_name
+                    existing["proc_path"] = proc_path
+                _render_flow_block(flow_key, is_new=False)
+                return
+
+            # Case 2: Update existing top-level flow
+            if existing is not None:
+                if pid not in (None, 0) and existing.get("pid") in (None, 0):
+                    existing["pid"] = pid
+                    existing["proc_name"] = proc_name
+                    existing["proc_path"] = proc_path
+                if direction in ("OUT", "LAN"):
+                    existing["tx_pkts"] = pkts
+                    existing["tx_bytes"] = nbytes
+                    existing["tx_state"] = state
+                    existing["tx_action"] = action
+                    if seqnum is not None:
+                        existing["tx_seqnum"] = seqnum
+                else:
+                    existing["rx_pkts"] = pkts
+                    existing["rx_bytes"] = nbytes
+                    existing["in_action"] = action
+                    existing["in_last_action"] = last_action
+                    existing["in_event_id"] = event_id
+                    if seqnum is not None:
+                        existing["in_seqnum"] = seqnum
+                    existing["in_last_ts"] = last_ts
+                existing["last_ts"] = last_ts
+                _render_flow_block(flow_key, is_new=False)
+                return
+
+            # Case 3: Insert new top-level flow row
+            if len(flow_nodes) >= win_state["max_rows"]:
+                return
+
+            fid = next_fid[0]
+            next_fid[0] += 1
+            fid_to_key[fid] = flow_key
+
+            flow_nodes[flow_key] = {
+                "fid": fid,
+                "expanded": False,
+                "mode": mode,
+                "proto": proto,
+                "ip_ver": ip_ver,
+                "parent_dir": direction,
+                "l_ip": l_ip,
+                "l_port": l_port,
+                "r_ip": r_ip,
+                "r_port": r_port,
+                "pid": pid,
+                "proc_name": proc_name,
+                "proc_path": proc_path,
+                "tx_pkts": pkts if direction in ("OUT", "LAN") else 0,
+                "tx_bytes": nbytes if direction in ("OUT", "LAN") else 0,
+                "tx_state": state,
+                "tx_action": action if direction in ("OUT", "LAN") else "",
+                "tx_seqnum": seqnum if direction in ("OUT", "LAN") else None,
+                "rx_pkts": pkts if direction == "IN" else 0,
+                "rx_bytes": nbytes if direction == "IN" else 0,
+                "in_action": action if direction == "IN" else "",
+                "in_last_action": last_action if direction == "IN" else "Recv",
+                "in_event_id": event_id if direction == "IN" else None,
+                "in_seqnum": seqnum if direction == "IN" else None,
+                "in_last_ts": last_ts if direction == "IN" else None,
+                "first_ts": first_ts,
+                "last_ts": last_ts,
+            }
+            _render_flow_block(flow_key, is_new=True)
+
+        win_logger.info("Secuditor Traffic Flow Log")
 
         # Start / Stop / Export
         def parse_ports():
-
             value = port_var.get().strip()
-
             if not value:
                 return None
-
             ports = set()
-
             for item in value.split(","):
-
                 item = item.strip()
-
                 if not item:
                     continue
-
                 try:
-
                     port = int(item)
-
                 except ValueError:
-
                     messagebox.showerror(
                         "Invalid Port",
                         f"Invalid port value:\n\n{item}",
                         parent=traflow_win
                     )
-
                     return False
-
                 if not 1 <= port <= 65535:
-
                     messagebox.showerror(
                         "Invalid Port",
                         f"Port must be between 1 and 65535:\n\n{port}",
                         parent=traflow_win
                     )
-
                     return False
-
                 ports.add(port)
-
-            if not ports:
-
-                return None
-
-            return sorted(ports)
+            return sorted(ports) if ports else None
 
         def flow_worker(ports, run_stop_event, run_id):
-
             start_time = time.time()
-
             try:
-
-                interface, local = (
-                    get_default_interface_and_ip()
-                )
-
+                interface, local = get_default_interface_and_ip()
                 win_logger.info("")
+                win_logger.info(f"Interface: {interface or 'N/A'}")
+                win_logger.info(f"Local IP: {local or 'N/A'}")
 
-                win_logger.info(
-                    f"Interface: {interface or 'N/A'}"
-                )
-
-                win_logger.info(
-                    f"Local IP: {local or 'N/A'}"
-                )
-
+                subnet = None
                 if local:
-
                     try:
-
-                        subnet = guess_subnet(
-                            local,
-                            24
-                        )
-
-                        win_logger.info(
-                            f"Detected subnet: {subnet}"
-                        )
-
+                        subnet = guess_subnet(local, 24)
+                        win_logger.info(f"Detected subnet: {subnet}")
                     except Exception:
-
                         subnet = None
 
-                else:
-
-                    subnet = None
-
-                if ports:
-
-                    win_logger.info(
-                        f"Port filter: "
-                        f"{', '.join(map(str, ports))}"
-                    )
-
-                else:
-
-                    win_logger.info(
-                        "Port filter: All"
-                    )
-
+                ports_disp = ", ".join(map(str, ports)) if ports else "All"
+                win_logger.info(f"Port filter: {ports_disp}")
                 win_logger.info("")
+
+                ui_queue.put(("meta", {
+                    "interface": interface or "N/A",
+                    "local": local or "N/A",
+                    "subnet": str(subnet) if subnet else "N/A",
+                    "ports": ports_disp,
+                }))
 
                 if run_stop_event.is_set():
                     return
@@ -2183,41 +2850,27 @@ class TrafficFlow:
                     skip_time_wait=True,
                     stop_event=run_stop_event,
                     logger=win_logger,
+                    on_flow=lambda evt: ui_queue.put(("flow", evt)),
+                    on_mode=lambda mode_str: ui_queue.put(("meta", {"mode": mode_str})),
                 )
-
             finally:
-
-                elapsed = (
-                    time.time()
-                    - start_time
-                )
-
+                elapsed = time.time() - start_time
                 win_logger.info("")
-
-                win_logger.info(
-                    f"Traffic Flow finished in "
-                    f"{elapsed:.1f} seconds"
-                )
-
+                win_logger.info(f"Traffic Flow finished in {elapsed:.1f} seconds")
                 ui_queue.put(("done", (run_id, run_stop_event.is_set())))
 
         def start_flow():
-
-            if (
-                win_state["thread"]
-                and win_state["thread"].is_alive()
-            ):
+            if win_state["thread"] and win_state["thread"].is_alive():
                 return
 
             ports = parse_ports()
-
             if ports is False:
                 return
 
-            txt.config(state="normal")
-            txt.delete("1.0", "end")
-            txt.config(state="disabled")
-
+            flow_nodes.clear()
+            fid_to_key.clear()
+            next_fid[0] = 1
+            _reset_text_header()
             win_log_buffer.clear()
 
             run_stop_event = threading.Event()
@@ -2225,15 +2878,13 @@ class TrafficFlow:
             win_state["run_id"] += 1
             current_run_id = win_state["run_id"]
             self.stop_event = run_stop_event
-            self.seen.clear()
 
             btn_start["state"] = "disabled"
             btn_stop["state"] = "normal"
             port_entry["state"] = "disabled"
 
-            status_var.set(
-                "Traffic flow running..."
-            )
+            status_var.set("Traffic flow running...")
+            session_meta["mode"] = "Starting..."
 
             t = threading.Thread(
                 target=flow_worker,
@@ -2242,85 +2893,60 @@ class TrafficFlow:
             )
             win_state["thread"] = t
             self.flow_thread = t
-
             t.start()
 
         def stop_flow():
-
-            if (
-                win_state["thread"]
-                and win_state["thread"].is_alive()
-            ):
-
+            if win_state["thread"] and win_state["thread"].is_alive():
                 if win_state["run_stop_event"] is not None:
                     win_state["run_stop_event"].set()
-
                 try:
                     if traflow_win.winfo_exists():
                         status_var.set("Stopping...")
                         btn_stop["state"] = "disabled"
                 except tk.TclError:
                     pass
-
-                win_logger.warning(
-                    "Stop requested..."
-                )
+                win_logger.warning("Stop requested...")
 
         def export_logs():
+            export_buf = _ThreadSafeLogBuffer()
+            export_buf.write("Secuditor Traffic Flow Log\n")
+            export_buf.write(
+                f"Interface: {session_meta['interface']} | Local IP: {session_meta['local']} | "
+                f"Subnet: {session_meta['subnet']} | Ports: {session_meta['ports']} | Mode: {session_meta['mode']}\n\n"
+            )
+            if flow_nodes:
+                export_buf.write(_TABLE_HEADER)
+                for node in flow_nodes.values():
+                    for chunk, _ in _build_flow_segments(node, expanded=True):
+                        export_buf.write(chunk)
+            else:
+                raw_fallback = win_log_buffer.getvalue()
+                if raw_fallback.strip():
+                    export_buf.write(raw_fallback)
             _export_log_buffer(
                 traflow_win,
                 "Export Traffic Flow Log",
-                win_log_buffer,
+                export_buf,
                 handle_errors=True
             )
 
-        # Buttons
-        buttons = ttk.Frame(
-            traflow_win
-        )
+        # Buttons (frame already packed at bottom above)
+        btn_start = ttk.Button(buttons, text="Start", command=start_flow)
+        btn_start.grid(row=0, column=0, padx=5)
 
-        buttons.pack(
-            pady=10
-        )
+        btn_stop = ttk.Button(buttons, text="Stop", command=stop_flow, state="disabled")
+        btn_stop.grid(row=0, column=1, padx=5)
 
-        btn_start = ttk.Button(
-            buttons,
-            text="Start",
-            command=start_flow
-        )
+        btn_expand = ttk.Button(buttons, text="Expand All", command=lambda: _set_all_open(True))
+        btn_expand.grid(row=0, column=2, padx=5)
 
-        btn_start.grid(
-            row=0,
-            column=0,
-            padx=5
-        )
+        btn_collapse = ttk.Button(buttons, text="Collapse All", command=lambda: _set_all_open(False))
+        btn_collapse.grid(row=0, column=3, padx=5)
 
-        btn_stop = ttk.Button(
-            buttons,
-            text="Stop",
-            command=stop_flow,
-            state="disabled"
-        )
+        btn_export = ttk.Button(buttons, text="Export Logs", command=export_logs)
+        btn_export.grid(row=0, column=4, padx=5)
 
-        btn_stop.grid(
-            row=0,
-            column=1,
-            padx=5
-        )
-
-        btn_export = ttk.Button(
-            buttons,
-            text="Export Logs",
-            command=export_logs
-        )
-
-        btn_export.grid(
-            row=0,
-            column=2,
-            padx=5
-        )
-
-        # Main-thread UI queue poller (drains logs FIFO before applying done state)
+        # Main-thread UI queue poller
         def drain_ui_queue():
             if win_state["closed"]:
                 return
@@ -2329,23 +2955,20 @@ class TrafficFlow:
                     win_state["closed"] = True
                     return
 
-                log_batch = []
                 done_payload = None
-                while True:
+                processed = 0
+                while processed < 200:
                     try:
                         kind, payload = ui_queue.get_nowait()
                     except queue.Empty:
                         break
-                    if kind == "log":
-                        log_batch.append(payload)
+                    processed += 1
+                    if kind == "flow":
+                        _upsert_flow_event(payload)
+                    elif kind == "meta" and isinstance(payload, dict):
+                        session_meta.update(payload)
                     elif kind == "done":
                         done_payload = payload
-
-                if log_batch:
-                    txt.config(state="normal")
-                    txt.insert("end", "\n".join(log_batch) + "\n")
-                    txt.see("end")
-                    txt.config(state="disabled")
 
                 if done_payload is not None:
                     finished_run_id, was_stopped = done_payload
@@ -2377,8 +3000,6 @@ class TrafficFlow:
                 win_state["run_stop_event"].set()
 
             _close_logger_handlers(win_logger)
-            if self.text_handler is win_text_handler:
-                self.text_handler = None
 
             if self.traflow_win is traflow_win:
                 self.traflow_win = None
@@ -2410,19 +3031,18 @@ class LanScanner:
     MAX_SUBNET_HOSTS = 512
 
     UDP_PROBES: Dict[int, bytes] = {
-        53: b"\xaa\xaa\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07version\x04bind\x00\x00\x10\x00\x03",
+        53: b"\xaa\xaa\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01",
         69: b"\x00\x01test\x00octet\x00",
         123: b"\x1b" + 47 * b"\0",
         137: b"\x80\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x20CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00\x00!\x00\x01",
         161: b"\x30\x26\x02\x01\x01\x04\x06public\xa0\x19\x02\x04\x00\x00\x00\x00\x02\x01\x00\x02\x01\x00\x30\x0b\x30\x09\x06\x05\x2b\x06\x01\x02\x01\x05\x00",
-        162: b"\x30\x26\x02\x01\x01\x04\x06public\xa0\x19\x02\x04\x00\x00\x00\x00\x02\x01\x00\x02\x01\x00\x30\x0b\x30\x09\x06\x05\x2b\x06\x01\x02\x01\x05\x00",
         520: b"\x01\x01\x00\x00" + 20 * b"\x00",
         1434: b"\x02",
         1900: b'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n',
+        3478: b"\x00\x01\x00\x00\x21\x12\xa4\x42\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c",
         5353: b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09_services\x07_dns-sd\x04_udp\x05local\x00\x00\x0c\x00\x01",
         5683: b"\x40\x01\x12\x34",
         11211: b"\x00\x00\x00\x00\x00\x01\x00\x00stats\r\n",
-        27015: b"\xff\xff\xff\xffTSource Engine Query\x00",
     }
 
     _TABLE_HEADERS = ["IP Address", "Vendor", "MAC", "Alive", "Open Ports"]
@@ -2516,6 +3136,96 @@ class LanScanner:
             pass
         return ip_to_mac
 
+    @staticmethod
+    def _get_os_dhcp_servers() -> set:
+        """Passively read active IPv4 DHCP server IPs from Windows iphlpapi!GetAdaptersAddresses (zero network traffic)."""
+        servers = set()
+        if not IS_WINDOWS:
+            return servers
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _SOCKET_ADDRESS(ctypes.Structure):
+                _fields_ = [
+                    ("lpSockaddr", ctypes.c_void_p),
+                    ("iSockaddrLength", ctypes.c_int),
+                ]
+
+            class _IP_ADAPTER_ADDRESSES_LH(ctypes.Structure):
+                pass
+
+            _IP_ADAPTER_ADDRESSES_LH._fields_ = [
+                ("Length", wintypes.ULONG),
+                ("IfIndex", wintypes.DWORD),
+                ("Next", ctypes.POINTER(_IP_ADAPTER_ADDRESSES_LH)),
+                ("AdapterName", ctypes.c_char_p),
+                ("FirstUnicastAddress", ctypes.c_void_p),
+                ("FirstAnycastAddress", ctypes.c_void_p),
+                ("FirstMulticastAddress", ctypes.c_void_p),
+                ("FirstDnsServerAddress", ctypes.c_void_p),
+                ("DnsSuffix", wintypes.LPWSTR),
+                ("Description", wintypes.LPWSTR),
+                ("FriendlyName", wintypes.LPWSTR),
+                ("PhysicalAddress", ctypes.c_ubyte * 8),
+                ("PhysicalAddressLength", wintypes.DWORD),
+                ("Flags", wintypes.DWORD),
+                ("Mtu", wintypes.DWORD),
+                ("IfType", wintypes.DWORD),
+                ("OperStatus", ctypes.c_int),
+                ("Ipv6IfIndex", wintypes.DWORD),
+                ("ZoneIndices", wintypes.DWORD * 16),
+                ("FirstPrefix", ctypes.c_void_p),
+                ("TransmitLinkSpeed", ctypes.c_uint64),
+                ("ReceiveLinkSpeed", ctypes.c_uint64),
+                ("FirstWinsServerAddress", ctypes.c_void_p),
+                ("FirstGatewayAddress", ctypes.c_void_p),
+                ("Ipv4Metric", wintypes.ULONG),
+                ("Ipv6Metric", wintypes.ULONG),
+                ("Luid", ctypes.c_uint64),
+                ("Dhcpv4Server", _SOCKET_ADDRESS),
+            ]
+
+            iphlpapi = ctypes.WinDLL(_system_exe("iphlpapi.dll"), use_last_error=True)
+            iphlpapi.GetAdaptersAddresses.argtypes = [
+                wintypes.ULONG,
+                wintypes.ULONG,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.ULONG),
+            ]
+            iphlpapi.GetAdaptersAddresses.restype = wintypes.ULONG
+
+            # AF_INET=2; skip anycast/multicast/dns/friendly-name for minimal buffer
+            GAA_FLAGS = 0x0002 | 0x0004 | 0x0008 | 0x0020
+            buf_len = wintypes.ULONG(16384)
+            buf = ctypes.create_string_buffer(buf_len.value)
+            rc = iphlpapi.GetAdaptersAddresses(2, GAA_FLAGS, None, buf, ctypes.byref(buf_len))
+            if rc == 111 and buf_len.value > 0:  # ERROR_BUFFER_OVERFLOW
+                buf = ctypes.create_string_buffer(buf_len.value)
+                rc = iphlpapi.GetAdaptersAddresses(2, GAA_FLAGS, None, buf, ctypes.byref(buf_len))
+
+            if rc == 0:
+                min_len = ctypes.sizeof(_IP_ADAPTER_ADDRESSES_LH)
+                ptr = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES_LH))
+                while ptr:
+                    adapter = ptr.contents
+                    # IfOperStatusUp == 1, ignore loopback (24), require IP_ADAPTER_DHCP_ENABLED (0x0004)
+                    if adapter.Length >= min_len and adapter.OperStatus == 1 and adapter.IfType != 24 and (adapter.Flags & 0x0004):
+                        sa_ptr = adapter.Dhcpv4Server.lpSockaddr
+                        sa_len = adapter.Dhcpv4Server.iSockaddrLength
+                        if sa_ptr and sa_len >= 8:
+                            raw = ctypes.string_at(sa_ptr, sa_len)
+                            family = int.from_bytes(raw[0:2], "little")
+                            if family == 2:  # AF_INET
+                                dhcp_ip = socket.inet_ntop(socket.AF_INET, raw[4:8])
+                                if dhcp_ip not in ("0.0.0.0", "255.255.255.255"):
+                                    servers.add(dhcp_ip)
+                    ptr = adapter.Next
+        except Exception:
+            pass
+        return servers
+
     def _scan_ports(
         self,
         ip: str,
@@ -2523,27 +3233,44 @@ class LanScanner:
         timeout: float = 0.5,
         max_workers: int = 100,
         on_port_found=None,
-        stop_event: Optional[threading.Event] = None
+        stop_event: Optional[threading.Event] = None,
+        dhcp_servers: Optional[set] = None,
     ) -> List[int]:
 
         open_ports = []
-        ports_list = list(ports)
+        ports_list = list(dict.fromkeys(ports))
 
         if not ports_list or self._scan_stopped(stop_event):
             return []
+
+        # Port 67 (DHCP server): resolve passively via OS adapter state (no UDP bind/firewall popup)
+        if 67 in ports_list:
+            resolved_dhcp = dhcp_servers if dhcp_servers is not None else self._get_os_dhcp_servers()
+            if ip in resolved_dhcp:
+                open_ports.append(67)
+                if on_port_found:
+                    try:
+                        on_port_found(67)
+                    except Exception:
+                        pass
+            ports_list = [p for p in ports_list if p != 67]
+
+        if not ports_list or self._scan_stopped(stop_event):
+            return sorted(open_ports)
+
+        tcp_ports_set = set(COMMON_PORTS_TCP)
+        udp_ports_set = set(COMMON_PORTS_UDP)
 
         def _try_port(port: int) -> Optional[int]:
             if self._scan_stopped(stop_event):
                 return None
 
-            if port in COMMON_PORTS_UDP or port in self.UDP_PROBES:
+            # Check fast TCP connect first for TCP and dual-protocol ports
+            if port in tcp_ports_set or port not in udp_ports_set:
                 try:
-                    probe = self.UDP_PROBES.get(port, b"\x00")
-                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                         s.settimeout(timeout)
-                        s.sendto(probe, (ip, port))
-                        data, _ = s.recvfrom(1024)
-                        if data:
+                        if s.connect_ex((ip, port)) == 0:
                             return port
                 except Exception:
                     pass
@@ -2551,11 +3278,14 @@ class LanScanner:
             if self._scan_stopped(stop_event):
                 return None
 
-            if port not in COMMON_PORTS_UDP or port in COMMON_PORTS_TCP:
+            if port in udp_ports_set or port in self.UDP_PROBES:
                 try:
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    probe = self.UDP_PROBES.get(port, b"\x00")
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                         s.settimeout(timeout)
-                        if s.connect_ex((ip, port)) == 0:
+                        s.sendto(probe, (ip, port))
+                        data, _ = s.recvfrom(1024)
+                        if data:
                             return port
                 except Exception:
                     pass
@@ -2643,6 +3373,8 @@ class LanScanner:
         # Warm OUI cache before spawning worker threads
         load_oui_database()
 
+        dhcp_servers = self._get_os_dhcp_servers() if (do_port_scan and 67 in ports) else set()
+
         ip_mac = self._parse_arp_table()
         arp_lock = threading.Lock()
         last_arp_refresh = [time.monotonic()]
@@ -2721,7 +3453,9 @@ class LanScanner:
             if do_port_scan:
                 with port_scan_sem:
                     if not self._scan_stopped(stop_event):
-                        open_ports = self._scan_ports(ip, ports, port_timeout, 32, stop_event=stop_event)
+                        open_ports = self._scan_ports(
+                            ip, ports, port_timeout, 32, stop_event=stop_event, dhcp_servers=dhcp_servers
+                        )
             if self._scan_stopped(stop_event):
                 return
 
@@ -3159,7 +3893,8 @@ class LanScanner:
 
         ttk.Label(
             lanscan_win,
-            textvariable=status_var
+            textvariable=status_var,
+            style="StatusBold.TLabel",
         ).pack(pady=(10, 5))
 
         # Spinner
@@ -3501,8 +4236,16 @@ class WifiAuditor:
         6: "WPA2-Personal",
         8: "WPA3-Personal (SAE)",
         9: "WPA3-Personal (FT-SAE)",
+        11: "WPA3-Enterprise (Suite-B)",
         12: "WPA3-Enterprise (192-bit)",
+        13: "WPA3-Enterprise (FT-SHA384)",
+        14: "WPA2/WPA3-Enterprise (FILS-SHA256)",
+        15: "WPA3-Enterprise (FILS-SHA384)",
+        16: "WPA2/WPA3-Enterprise (FT-FILS-SHA256)",
+        17: "WPA3-Enterprise (FT-FILS-SHA384)",
         18: "Enhanced Open (OWE)",
+        19: "WPA2/WPA3-Personal (FT-PSK-SHA384)",
+        20: "WPA2/WPA3-Personal (PSK-SHA384)",
         24: "WPA3-Personal (SAE-EXT)",
     }
 
@@ -3600,6 +4343,7 @@ class WifiAuditor:
         """Parse 802.11 Information Elements (RSN IE 48 & WPA IE 221) for per-BSSID security."""
         import struct
 
+        has_rsn_ie = False
         rsn_akms = []
         rsn_ciphers = []
         pmf_state = ""
@@ -3620,6 +4364,7 @@ class WifiAuditor:
 
             # IE 48: RSN (WPA2 / WPA3 / OWE)
             if ie_id == 48 and len(body) >= 8:
+                has_rsn_ie = True
                 try:
                     # version (2), group cipher (4), pairwise count (2)
                     off = 6
@@ -3700,6 +4445,10 @@ class WifiAuditor:
                 auth = rsn_akms[0]
             cipher = "/".join(rsn_ciphers) if rsn_ciphers else "AES-CCMP"
             return auth, cipher, pmf_state
+
+        if has_rsn_ie:
+            cipher = "/".join(rsn_ciphers) if rsn_ciphers else "AES-CCMP"
+            return "WPA2/WPA3 (RSN)", cipher, pmf_state
 
         if wpa1_akms:
             auth = wpa1_akms[0]
@@ -4100,6 +4849,12 @@ class WifiAuditor:
                                 auth, cipher, pmf = cls._parse_bss_security_from_ies(
                                     ie_bytes, int(bss.usCapabilityInformation)
                                 )
+                                if auth == "WPA2/WPA3 (RSN)" and ssid in avail_map:
+                                    avail_auth, avail_cipher, _ = avail_map[ssid]
+                                    if avail_auth and avail_auth not in ("Open", "WEP", "Unknown"):
+                                        auth = avail_auth
+                                    if avail_cipher and avail_cipher not in ("None", "WEP", "Unknown"):
+                                        cipher = avail_cipher
                             elif ssid in avail_map:
                                 auth, cipher, _ = avail_map[ssid]
                                 pmf = ""
@@ -4154,9 +4909,18 @@ class WifiAuditor:
 
         # 2. Current Connection Summary
         conns = audit.get("current_connections", [])
+        has_connected_iface = any(
+            str(iface.get("state") or "").strip().lower() == "connected"
+            for iface in audit.get("interfaces", [])
+        )
         lines.append("Active Wi-Fi Connection:")
         if not conns:
-            lines.append("  Not currently connected to a Wi-Fi network.")
+            if has_connected_iface and audit.get("location_blocked"):
+                lines.append(
+                    "  Connected (details restricted by Windows Location privacy / elevated profile isolation; Error 5)."
+                )
+            else:
+                lines.append("  Not currently connected to a Wi-Fi network.")
         else:
             for c in conns:
                 lines.append(f"  SSID:       {c['ssid']}")
@@ -4271,7 +5035,7 @@ class WifiAuditor:
         }
 
         status_var = tk.StringVar(value="Ready")
-        ttk.Label(wifi_win, textvariable=status_var).pack(pady=(10, 5))
+        ttk.Label(wifi_win, textvariable=status_var, style="StatusBold.TLabel").pack(pady=(10, 5))
 
         progress = ttk.Progressbar(wifi_win, mode="indeterminate", length=300)
         progress.pack(pady=5)
@@ -4553,9 +5317,9 @@ class FileChecker:
         return "High (compressed, encrypted, or packed)"
 
     @staticmethod
-    def _detect_magic_type(header: bytes, file_path: str) -> str:
+    def _detect_magic_type(header: bytes, file_path: str, is_valid_pe: Optional[bool] = None) -> str:
         ext = os.path.splitext(file_path)[1].lower()
-        if header.startswith(b"MZ"):
+        if header.startswith(b"MZ") and (is_valid_pe is not False):
             return "Windows PE Binary (EXE/DLL/SYS)"
         if header.startswith(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"):
             return "Microsoft Compound Document (MSI / OLE)"
@@ -4588,9 +5352,218 @@ class FileChecker:
             return "Plaintext / ASCII"
         return f"Binary / Data ({ext.upper().lstrip('.') or 'unknown'})"
 
+    _SENSITIVE_ORIGINAL_FILENAMES = frozenset({
+        "powershell.exe", "pwsh.exe", "cmd.exe", "certutil.exe",
+        "rundll32.exe", "regsvr32.exe", "mshta.exe", "wscript.exe",
+        "cscript.exe", "svchost.exe", "lsass.exe", "csrss.exe",
+        "services.exe", "smss.exe", "winlogon.exe", "explorer.exe",
+        "taskhostw.exe", "bitsadmin.exe", "msiexec.exe", "schtasks.exe",
+        "net.exe", "net1.exe", "whoami.exe", "wmic.exe", "sc.exe", "reg.exe",
+        "nc.exe", "ncat.exe", "mimikatz.exe", "procdump.exe",
+    })
+    _PE_EXTENSIONS = frozenset({
+        ".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl", ".drv", ".efi",
+        ".mui", ".pyd", ".ax", ".tsp", ".ime", ".acm", ".com", ".bin", ".tmp",
+    })
+    _STRICT_PE_EXTENSIONS = frozenset({".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl", ".drv"})
+    _EXEC_OR_SCRIPT_EXTENSIONS = frozenset({
+        ".exe", ".scr", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".js",
+        ".jse", ".hta", ".msi", ".pif", ".lnk", ".dll",
+    })
+    _DOC_OR_MEDIA_EXTENSIONS = frozenset({
+        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt",
+        ".rtf", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".mp3", ".mp4", ".zip",
+    })
+    _ZONE_ID_NAMES = {
+        "0": "Local Computer",
+        "1": "Local Intranet",
+        "2": "Trusted Sites",
+        "3": "Internet",
+        "4": "Restricted Sites",
+    }
+
+    @classmethod
+    def _inspect_motw_and_ads(cls, file_path: str) -> dict:
+        """Read-only inspection of Mark-of-the-Web (:Zone.Identifier) and NTFS Alternate Data Streams."""
+        info = {"motw": None, "ads_streams": []}
+        if not IS_WINDOWS:
+            return info
+
+        # 1. Read :Zone.Identifier (Mark-of-the-Web)
+        try:
+            with open(f"{file_path}:Zone.Identifier", "r", encoding="utf-8", errors="replace") as zf:
+                raw_motw = zf.read(8192)
+            zone_id = None
+            referrer = None
+            host_url = None
+            for ln in raw_motw.splitlines():
+                line_s = ln.strip()
+                if "=" not in line_s or line_s.startswith("["):
+                    continue
+                k, v = line_s.split("=", 1)
+                kl = k.strip().lower()
+                vs = v.strip()
+                if kl == "zoneid":
+                    zone_id = vs
+                elif kl == "referrerurl" and vs:
+                    referrer = vs[:160] + ("..." if len(vs) > 160 else "")
+                elif kl == "hosturl" and vs:
+                    host_url = vs[:160] + ("..." if len(vs) > 160 else "")
+            if zone_id is not None or host_url or referrer:
+                zone_label = cls._ZONE_ID_NAMES.get(str(zone_id), f"Zone {zone_id}") if zone_id is not None else "Unknown"
+                info["motw"] = {
+                    "zone_id": zone_id,
+                    "zone_label": zone_label,
+                    "host_url": host_url,
+                    "referrer_url": referrer,
+                }
+        except OSError:
+            pass
+
+        # 2. Enumerate NTFS Alternate Data Streams via kernel32 FindFirstStreamW / FindNextStreamW
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
+
+            class _WIN32_FIND_STREAM_DATA(ctypes.Structure):
+                _fields_ = [
+                    ("StreamSize", ctypes.c_longlong),
+                    ("cStreamName", ctypes.c_wchar * 296),
+                ]
+
+            k32.FindFirstStreamW.argtypes = [
+                wintypes.LPCWSTR,
+                ctypes.c_int,
+                ctypes.POINTER(_WIN32_FIND_STREAM_DATA),
+                wintypes.DWORD,
+            ]
+            k32.FindFirstStreamW.restype = ctypes.c_void_p
+            k32.FindNextStreamW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WIN32_FIND_STREAM_DATA)]
+            k32.FindNextStreamW.restype = wintypes.BOOL
+            k32.FindClose.argtypes = [ctypes.c_void_p]
+            k32.FindClose.restype = wintypes.BOOL
+
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            fsd = _WIN32_FIND_STREAM_DATA()
+            h = k32.FindFirstStreamW(file_path, 0, ctypes.byref(fsd), 0)
+            if h and h != INVALID_HANDLE_VALUE:
+                try:
+                    while len(info["ads_streams"]) < 32:
+                        sname = fsd.cStreamName or ""
+                        if sname and sname.upper() != "::$DATA":
+                            info["ads_streams"].append((sname, int(fsd.StreamSize)))
+                        if not k32.FindNextStreamW(h, ctypes.byref(fsd)):
+                            break
+                finally:
+                    k32.FindClose(h)
+        except Exception:
+            pass
+
+        return info
+
+    @classmethod
+    def _check_filename_and_magic_anomalies(
+        cls,
+        file_path: str,
+        header: bytes,
+        file_size: int,
+        is_valid_pe: Optional[bool] = None,
+    ) -> List[str]:
+        """Detect Unicode RLO spoofing, double extensions, and extension vs. magic-byte mismatches."""
+        alerts: List[str] = []
+        basename = os.path.basename(file_path)
+        ext = os.path.splitext(basename)[1].lower()
+
+        # 1. Unicode Right-to-Left Override / BiDi spoofing (T1036.007)
+        bidi_chars = {"\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"}
+        if any(ch in bidi_chars for ch in basename):
+            alerts.append("Unicode BiDi/RLO control character detected in filename (possible extension spoofing)")
+
+        # 2. Double extension spoofing (e.g. invoice.pdf.exe)
+        parts = basename.lower().split(".")
+        if len(parts) >= 3:
+            last_ext = "." + parts[-1]
+            prev_ext = "." + parts[-2]
+            if last_ext in cls._EXEC_OR_SCRIPT_EXTENSIONS and prev_ext in cls._DOC_OR_MEDIA_EXTENSIONS:
+                alerts.append(f"Suspicious double extension detected ('{prev_ext}{last_ext}')")
+
+        # 3. Extension vs. magic-bytes mismatch
+        if file_size > 0 and header:
+            is_pe = header.startswith(b"MZ") and (is_valid_pe is not False)
+            is_elf = header.startswith(b"\x7fELF")
+            is_pdf = header.startswith(b"%PDF-")
+
+            if is_pe and ext and ext not in cls._PE_EXTENSIONS:
+                alerts.append(f"Disguised PE binary: file has '{ext}' extension but begins with a Windows PE (MZ) header")
+            elif is_elf and ext in cls._DOC_OR_MEDIA_EXTENSIONS:
+                alerts.append(f"Disguised ELF binary: file has '{ext}' extension but begins with an ELF header")
+            elif ext in cls._STRICT_PE_EXTENSIONS and not is_pe:
+                alerts.append(f"Extension/content mismatch: '{ext}' file does not begin with a Windows PE (MZ) header")
+            elif ext == ".pdf" and len(header) >= 5 and not is_pdf:
+                alerts.append("Extension/content mismatch: '.pdf' file does not begin with a '%PDF-' header")
+
+        return alerts
+
+    @classmethod
+    def _read_pe_version_info(cls, file_path: str) -> Optional[dict]:
+        """Read PE VS_VERSIONINFO strings read-only via win32api and check for OriginalFilename masquerading."""
+        if not IS_WINDOWS:
+            return None
+        try:
+            import win32api
+            try:
+                trans = win32api.GetFileVersionInfo(file_path, r"\VarFileInfo\Translation")
+            except Exception:
+                trans = None
+            candidates = list(trans[:4]) if trans else []
+            for fb in ((0x0409, 0x04B0), (0x0409, 0x04E4)):
+                if fb not in candidates:
+                    candidates.append(fb)
+            fields = {}
+            for lang, codepage in candidates:
+                prefix = f"\\StringFileInfo\\{lang:04X}{codepage:04X}\\"
+                for key in ("CompanyName", "ProductName", "FileDescription", "FileVersion", "OriginalFilename", "InternalName"):
+                    try:
+                        val = win32api.GetFileVersionInfo(file_path, prefix + key)
+                        if val and str(val).strip():
+                            fields[key] = str(val).strip()
+                    except Exception:
+                        continue
+                if fields:
+                    break
+            if not fields:
+                return None
+
+            orig = fields.get("OriginalFilename", "")
+            masquerade_alert = None
+            rename_note = None
+            if orig:
+                actual_base = os.path.basename(file_path).lower()
+                orig_base = os.path.basename(orig).lower()
+                # Ignore .mui satellite resource suffix when comparing
+                actual_cmp = actual_base[:-4] if actual_base.endswith(".mui") else actual_base
+                orig_cmp = orig_base[:-4] if orig_base.endswith(".mui") else orig_base
+                if actual_cmp != orig_cmp:
+                    norm_actual = re.sub(r"[^a-z0-9]", "", os.path.splitext(actual_cmp)[0])
+                    norm_orig = re.sub(r"[^a-z0-9]", "", os.path.splitext(orig_cmp)[0])
+                    if orig_cmp in cls._SENSITIVE_ORIGINAL_FILENAMES:
+                        masquerade_alert = (
+                            f"Possible masquerading: file '{os.path.basename(file_path)}' "
+                            f"has OriginalFilename '{orig}'"
+                        )
+                    elif norm_actual != norm_orig:
+                        rename_note = f"Filename differs from OriginalFilename ('{orig}')"
+
+            fields["masquerade_alert"] = masquerade_alert
+            fields["rename_note"] = rename_note
+            return fields
+        except Exception:
+            return None
+
     @classmethod
     def _parse_pe_info(cls, file_path: str, file_size: int) -> Optional[dict]:
-        """Safely inspect PE headers and per-section entropy using pure-Python struct reads (never loads code)."""
+        """Safely inspect PE headers, mitigations, overlay, and per-section entropy using pure-Python struct reads."""
         import struct
         import datetime
 
@@ -4617,12 +5590,38 @@ class FileChecker:
                 opt_bytes = f.read(min(size_opt, 4096))
                 subsystem_name = "Unknown"
                 is_pe32_plus = False
+                mitigations = None
+                cert_offset = 0
+                cert_size = 0
                 if len(opt_bytes) >= 2:
                     magic = struct.unpack_from("<H", opt_bytes, 0)[0]
                     is_pe32_plus = (magic == 0x20B)
                     if len(opt_bytes) >= 70:
                         subsystem = struct.unpack_from("<H", opt_bytes, 68)[0]
                         subsystem_name = cls._PE_SUBSYSTEMS.get(subsystem, f"Subsystem({subsystem})")
+                    if len(opt_bytes) >= 72:
+                        dll_chars = struct.unpack_from("<H", opt_bytes, 70)[0]
+                        aslr = bool(dll_chars & 0x0040)
+                        high_entropy_va = bool(dll_chars & 0x0020)
+                        dep_nx = bool(dll_chars & 0x0100)
+                        cfg = bool(dll_chars & 0x4000)
+                        force_integrity = bool(dll_chars & 0x0080)
+                        no_seh = bool(dll_chars & 0x0400)
+                        mitigations = {
+                            "aslr": aslr,
+                            "high_entropy_va": high_entropy_va,
+                            "dep_nx": dep_nx,
+                            "cfg": cfg,
+                            "force_integrity": force_integrity,
+                            "no_seh": no_seh,
+                        }
+                    # IMAGE_DIRECTORY_ENTRY_SECURITY (index 4) holds raw file offset + size of Authenticode cert table
+                    rva_count_off = 108 if is_pe32_plus else 92
+                    sec_dir_off = 144 if is_pe32_plus else 128
+                    if len(opt_bytes) >= sec_dir_off + 8:
+                        num_rva = struct.unpack_from("<I", opt_bytes, rva_count_off)[0]
+                        if num_rva > 4:
+                            cert_offset, cert_size = struct.unpack_from("<II", opt_bytes, sec_dir_off)
 
                 is_dll = bool(characteristics & 0x2000)
                 if subsystem_name.startswith("Native"):
@@ -4650,12 +5649,13 @@ class FileChecker:
                     except (OSError, OverflowError, ValueError):
                         compile_str = f"0x{time_date_stamp:08X} (Non-standard)"
 
-                # Section table (cap at 64 sections for safety against malformed headers)
+                # Section table (cap at 96 sections for safety against malformed headers)
                 sec_offset = e_lfanew + 24 + size_opt
                 sections = []
                 packer_hits = []
                 rwx_sections = []
-                max_sections = min(num_sections, 64)
+                max_sections = min(num_sections, 96)
+                max_section_end = sec_offset + max_sections * 40
                 if sec_offset + max_sections * 40 <= file_size:
                     f.seek(sec_offset)
                     sec_table = f.read(max_sections * 40)
@@ -4668,6 +5668,9 @@ class FileChecker:
                         virt_size, _, raw_size, raw_ptr = struct.unpack_from("<IIII", sec_table, off + 8)
                         sec_chars = struct.unpack_from("<I", sec_table, off + 36)[0]
 
+                        if raw_size > 0 and 0 < raw_ptr < file_size and raw_ptr + raw_size > max_section_end:
+                            max_section_end = raw_ptr + raw_size
+
                         r_flag = "R" if (sec_chars & 0x40000000) else "-"
                         w_flag = "W" if (sec_chars & 0x80000000) else "-"
                         x_flag = "X" if (sec_chars & 0x20000000) else "-"
@@ -4679,7 +5682,7 @@ class FileChecker:
                             packer_hits.append(sec_name)
 
                         sec_entropy = 0.0
-                        if raw_size > 0 and raw_ptr < file_size:
+                        if raw_size > 0 and 0 < raw_ptr < file_size:
                             readable = min(raw_size, file_size - raw_ptr, cls.MAX_SECTION_ENTROPY_BYTES)
                             counts = [0] * 256
                             f.seek(raw_ptr)
@@ -4701,6 +5704,57 @@ class FileChecker:
                             "flags": flags,
                         })
 
+                # PE Overlay detection (bytes after last section, excluding Authenticode cert table)
+                overlay_info = None
+                if sections and num_sections <= max_sections and max_section_end < file_size:
+                    overlay_ranges = []
+                    valid_cert = (
+                        cert_offset > 0
+                        and cert_size > 0
+                        and cert_offset >= max_section_end
+                        and cert_offset + cert_size <= file_size
+                    )
+                    if valid_cert:
+                        if cert_offset > max_section_end:
+                            overlay_ranges.append((max_section_end, cert_offset - max_section_end))
+                        after_cert = cert_offset + cert_size
+                        if after_cert < file_size:
+                            overlay_ranges.append((after_cert, file_size - after_cert))
+                    else:
+                        overlay_ranges.append((max_section_end, file_size - max_section_end))
+
+                    total_overlay = sum(sz for _, sz in overlay_ranges)
+                    if total_overlay > 0:
+                        ov_counts = [0] * 256
+                        ov_budget = cls.MAX_SECTION_ENTROPY_BYTES
+                        ov_sampled = 0
+                        for ov_off, ov_sz in overlay_ranges:
+                            if ov_budget <= 0:
+                                break
+                            to_read = min(ov_sz, ov_budget)
+                            f.seek(ov_off)
+                            rem = to_read
+                            while rem > 0:
+                                ch = f.read(min(cls.CHUNK_SIZE, rem))
+                                if not ch:
+                                    break
+                                for b in ch:
+                                    ov_counts[b] += 1
+                                rem -= len(ch)
+                                ov_sampled += len(ch)
+                                ov_budget -= len(ch)
+                        ov_entropy = cls._shannon_entropy_from_counts(ov_counts, ov_sampled)
+                        overlay_info = {
+                            "offset": overlay_ranges[0][0],
+                            "size": total_overlay,
+                            "size_str": cls._format_size(total_overlay),
+                            "entropy": ov_entropy,
+                            "entropy_class": cls._classify_entropy(ov_entropy),
+                            "suspicious": (total_overlay >= 4096 and ov_entropy >= 7.2),
+                        }
+
+                version_info = cls._read_pe_version_info(file_path)
+
                 return {
                     "arch": arch,
                     "pe_format": "PE32+" if is_pe32_plus else "PE32",
@@ -4708,6 +5762,9 @@ class FileChecker:
                     "subsystem": subsystem_name,
                     "compile_time": compile_str,
                     "timestamp_note": ts_note,
+                    "mitigations": mitigations,
+                    "overlay": overlay_info,
+                    "version_info": version_info,
                     "sections": sections,
                     "packer_hits": packer_hits,
                     "rwx_sections": rwx_sections,
@@ -5110,7 +6167,7 @@ class FileChecker:
 
     @classmethod
     def inspect_file(cls, raw_path: str, stop_event: Optional[threading.Event] = None) -> dict:
-        """Perform a strictly read-only hash, signature, entropy, and static PE inspection."""
+        """Perform a strictly read-only hash, signature, MotW/ADS, spoofing, entropy, and static PE inspection."""
         import datetime
         import hashlib
         import stat as stat_mod
@@ -5119,8 +6176,8 @@ class FileChecker:
         if not cleaned:
             raise ValueError("Please select or enter a file path to inspect.")
 
-        # Reject Windows device / pipe namespace paths
-        if cleaned.startswith(("\\\\.\\", "\\\\?\\PIPE\\", "//./")):
+        # Reject Windows device / pipe namespace paths (case-insensitive)
+        if cleaned.upper().startswith(("\\\\.\\", "\\\\?\\PIPE\\", "//./", "//?/PIPE/")):
             raise ValueError("Device and named pipe paths are not supported.")
 
         real_path = os.path.realpath(cleaned)
@@ -5160,8 +6217,13 @@ class FileChecker:
             return {"cancelled": True}
 
         overall_entropy = cls._shannon_entropy_from_counts(byte_counts, bytes_read)
-        magic_type = cls._detect_magic_type(header, real_path)
         pe_info = cls._parse_pe_info(real_path, file_size) if header.startswith(b"MZ") else None
+        is_valid_pe = pe_info is not None
+        magic_type = cls._detect_magic_type(header, real_path, is_valid_pe=is_valid_pe)
+        name_alerts = cls._check_filename_and_magic_anomalies(
+            real_path, header, file_size, is_valid_pe=is_valid_pe
+        )
+        motw_ads = cls._inspect_motw_and_ads(real_path)
 
         if stop_event and stop_event.is_set():
             return {"cancelled": True}
@@ -5181,6 +6243,8 @@ class FileChecker:
             "md5": h_md5.hexdigest(),
             "entropy": overall_entropy,
             "entropy_class": cls._classify_entropy(overall_entropy),
+            "name_alerts": name_alerts,
+            "motw_ads": motw_ads,
             "signature": sig_info,
             "pe": pe_info,
         }
@@ -5195,6 +6259,8 @@ class FileChecker:
         lines.append(f"  Type:        {data['file_type']}")
         lines.append(f"  Size:        {data['size_str']}")
         lines.append(f"  Modified:    {data['modified_utc']}")
+        for alert in (data.get("name_alerts") or []):
+            lines.append(f"  [!] {alert}")
         lines.append("")
 
         lines.append("Cryptographic Hashes:")
@@ -5202,6 +6268,30 @@ class FileChecker:
         lines.append(f"  SHA-1:       {data['sha1']}")
         lines.append(f"  MD5:         {data['md5']}")
         lines.append("")
+
+        motw_ads = data.get("motw_ads") or {}
+        motw = motw_ads.get("motw")
+        ads_streams = motw_ads.get("ads_streams") or []
+        if motw or ads_streams:
+            lines.append("Origin & NTFS Streams (MotW / ADS):")
+            if motw:
+                lines.append(f"  Mark-of-Web: ZoneId={motw.get('zone_id', '?')} ({motw.get('zone_label', 'Unknown')})")
+                if motw.get("host_url"):
+                    lines.append(f"  Host URL:    {motw['host_url']}")
+                if motw.get("referrer_url"):
+                    lines.append(f"  Referrer:    {motw['referrer_url']}")
+            other_ads = [
+                (n, sz) for (n, sz) in ads_streams
+                if n.lower() not in (":zone.identifier:$data", ":zone.identifier")
+            ]
+            if other_ads:
+                lines.append(f"  [!] Alternate Data Streams ({len(other_ads)} unexpected):")
+                for sname, ssz in other_ads:
+                    lines.append(f"      - {sname} ({cls._format_size(ssz)})")
+            elif ads_streams and not motw:
+                for sname, ssz in ads_streams:
+                    lines.append(f"  Stream:      {sname} ({cls._format_size(ssz)})")
+            lines.append("")
 
         sig = data.get("signature") or {}
         lines.append("Digital Signature (WinVerifyTrust):")
@@ -5233,6 +6323,45 @@ class FileChecker:
             if pe.get("timestamp_note"):
                 ct_line += f"  ({pe['timestamp_note']})"
             lines.append(f"  Compile Time:    {ct_line}")
+
+            mit = pe.get("mitigations")
+            if mit:
+                aslr_str = "On (High-Entropy)" if (mit["aslr"] and mit["high_entropy_va"]) else ("On" if mit["aslr"] else "Off")
+                dep_str = "On" if mit["dep_nx"] else "Off"
+                cfg_str = "On" if mit["cfg"] else "Off"
+                fi_str = "On" if mit["force_integrity"] else "Off"
+                lines.append(f"  Mitigations:     ASLR: {aslr_str} | DEP/NX: {dep_str} | CFG: {cfg_str} | Force Integrity: {fi_str}")
+                if not mit["aslr"] and not mit["dep_nx"]:
+                    lines.append("  [!] Binary lacks both ASLR and DEP/NX exploit mitigations")
+
+            ov = pe.get("overlay")
+            if ov:
+                prefix = "  [!] " if ov["suspicious"] else "  "
+                lines.append(
+                    f"{prefix}PE Overlay:     {ov['size_str']} at 0x{ov['offset']:X} "
+                    f"(Entropy: {ov['entropy']:.4f} — {ov['entropy_class']})"
+                )
+
+            vinfo = pe.get("version_info")
+            if vinfo:
+                meta_parts = []
+                if vinfo.get("CompanyName"):
+                    meta_parts.append(f"Company: {vinfo['CompanyName']}")
+                if vinfo.get("ProductName"):
+                    meta_parts.append(f"Product: {vinfo['ProductName']}")
+                if vinfo.get("FileVersion"):
+                    meta_parts.append(f"Version: {vinfo['FileVersion']}")
+                if meta_parts:
+                    lines.append(f"  Version Info:    {' | '.join(meta_parts)}")
+                if vinfo.get("FileDescription"):
+                    lines.append(f"  Description:     {vinfo['FileDescription']}")
+                if vinfo.get("OriginalFilename"):
+                    lines.append(f"  Original Name:   {vinfo['OriginalFilename']}")
+                if vinfo.get("masquerade_alert"):
+                    lines.append(f"  [!] {vinfo['masquerade_alert']}")
+                elif vinfo.get("rename_note"):
+                    lines.append(f"  Note:            {vinfo['rename_note']}")
+
             if pe.get("packer_hits"):
                 lines.append(f"  [!] Packer-like section name(s): {', '.join(pe['packer_hits'])}")
             if pe.get("rwx_sections"):
@@ -5309,7 +6438,7 @@ class FileChecker:
 
         # Top file picker & pasteable path bar
         path_frame = ttk.Frame(file_win)
-        path_frame.pack(fill="x", padx=12, pady=(10, 4))
+        path_frame.pack(side="top", fill="x", padx=12, pady=(10, 4))
 
         ttk.Label(path_frame, text="File Path:").pack(side="left", padx=(0, 6))
         path_var = tk.StringVar()
@@ -5336,12 +6465,16 @@ class FileChecker:
         btn_inspect.pack(side="left")
 
         status_var = tk.StringVar(value="Select or paste a file path to inspect (read-only — never executed)")
-        ttk.Label(file_win, textvariable=status_var).pack(pady=(4, 4))
+        ttk.Label(file_win, textvariable=status_var).pack(side="top", pady=(4, 4))
 
         progress = ttk.Progressbar(file_win, mode="indeterminate", length=300)
-        progress.pack(pady=4)
+        progress.pack(side="top", pady=4)
 
-        txt = _create_scrolled_log_text(file_win)
+        # Reserve bottom buttons BEFORE log output so buttons are never clipped
+        buttons = ttk.Frame(file_win)
+        buttons.pack(side="bottom", pady=(4, 10))
+
+        txt = _create_scrolled_log_text(file_win, height=18, pady=(2, 4))
 
         def inspect_worker(target_path, run_stop_event, run_id):
             start_time = time.time()
@@ -5390,7 +6523,7 @@ class FileChecker:
             btn_copy_sha["state"] = "disabled"
             btn_vt["state"] = "disabled"
             btn_stop["state"] = "normal"
-            status_var.set("Inspecting file (hashing, verifying signature, analyzing entropy)...")
+            status_var.set("Inspecting file (hashing, verifying signature, analyzing PE/MotW/entropy)...")
             progress.start(15)
 
             t = threading.Thread(
@@ -5440,9 +6573,6 @@ class FileChecker:
             )
 
         path_entry.bind("<Return>", start_inspect)
-
-        buttons = ttk.Frame(file_win)
-        buttons.pack(pady=10)
 
         btn_copy_sha = ttk.Button(buttons, text="Copy SHA-256", command=copy_sha256, state="disabled")
         btn_copy_sha.grid(row=0, column=0, padx=5)
@@ -5548,7 +6678,7 @@ class NetStatus:
         self.internet_status = None
 
     # --- Check Internet Connection ---
-    def check_internet_connection(self, timeout=3):
+    def check_internet_connection(self, timeout=2):
         """
         Check if the system has an active internet connection.
         """
@@ -5794,14 +6924,24 @@ class NetStatus:
         try:
             vpn_adapters = []
             vpn_connected = False
+            if_stats = psutil.net_if_stats()
 
             for name, addrs in psutil.net_if_addrs().items():
                 # Detect common VPN interface names
                 if _is_vpn_interface_name(name, keywords):
                     vpn_adapters.append(name)
+                    stat = if_stats.get(name)
+                    if stat is not None and not stat.isup:
+                        continue
 
                     for addr in addrs:
-                        if addr.family == socket.AF_INET and not addr.address.startswith("169.254"):
+                        ip_str = (addr.address or "").strip()
+                        if (
+                            addr.family == socket.AF_INET
+                            and ip_str
+                            and not ip_str.startswith(("169.254.", "127."))
+                            and ip_str != "0.0.0.0"
+                        ):
                             vpn_connected = True
 
             if not vpn_adapters:
@@ -5870,7 +7010,6 @@ class NetStatus:
 
             if net_status["Connected"]:
                 ip = net_status["External IP"]
-                _center_window(420, 270)
                 print("NAT Status function completed")
 
                 tk.Label(
@@ -5883,13 +7022,118 @@ class NetStatus:
 
                 tk.Frame(show_net, height=1, bg=p["border"]).pack(fill="x", padx=25)
 
+                ip_row = tk.Frame(show_net, bg=p["bg_chrome"])
+                ip_row.pack(pady=6)
+
                 tk.Label(
-                    show_net,
+                    ip_row,
                     text=f"Public IP: {ip}",
                     bg=p["bg_chrome"],
                     fg=p["fg_primary"],
                     font=("Segoe UI", 10)
-                ).pack(pady=6)
+                ).pack(side="left")
+
+                ip_clean = str(ip or "").strip()
+                if ip_clean and ip_clean.lower() not in ("unavailable", "unknown", "none", "n/a"):
+                    is_dark = get_theme_mode() == "dark"
+                    icon_fg = p["fg_muted"]
+                    icon_hover_fg = p["fg_primary"]
+                    check_fg = "#22C55E" if is_dark else "#16A34A"
+
+                    copy_btn = tk.Canvas(
+                        ip_row,
+                        width=22,
+                        height=22,
+                        bg=p["bg_chrome"],
+                        highlightthickness=0,
+                        bd=0,
+                        cursor="hand2",
+                        takefocus=True,
+                    )
+                    copy_state = {"copied": False, "hover": False, "focus": False}
+
+                    def _draw_copy_icon(cnv=copy_btn, st=copy_state):
+                        if not cnv.winfo_exists():
+                            return
+                        cnv.delete("all")
+                        cnv.configure(bg=p["bg_hover"] if st["hover"] else p["bg_chrome"])
+                        if st["focus"]:
+                            cnv.create_rectangle(1, 1, 20, 20, outline=p["fg_accent"], width=1)
+                        if st["copied"]:
+                            cnv.create_line(
+                                5, 11, 9, 15, 17, 7,
+                                fill=check_fg, width=2.0,
+                                capstyle="round", joinstyle="round",
+                            )
+                        else:
+                            col = icon_hover_fg if (st["hover"] or st["focus"]) else icon_fg
+                            # Front rounded rectangle (upper-right)
+                            cnv.create_line(
+                                9, 4, 16, 4, 17, 5, 17, 14, 16, 15, 9, 15, 8, 14, 8, 5, 9, 4,
+                                fill=col, width=1.8,
+                                capstyle="round", joinstyle="round",
+                            )
+                            # Back L-shaped sheet (lower-left)
+                            cnv.create_line(
+                                5, 7, 5, 17, 6, 18, 14, 18,
+                                fill=col, width=1.8,
+                                capstyle="round", joinstyle="round",
+                            )
+
+                    def _on_copy_enter(_e=None):
+                        copy_state["hover"] = True
+                        _draw_copy_icon()
+
+                    def _on_copy_leave(_e=None):
+                        copy_state["hover"] = False
+                        _draw_copy_icon()
+
+                    def _on_copy_focus_in(_e=None):
+                        copy_state["focus"] = True
+                        _draw_copy_icon()
+
+                    def _on_copy_focus_out(_e=None):
+                        copy_state["focus"] = False
+                        _draw_copy_icon()
+
+                    def _reset_copy_icon():
+                        copy_state["copied"] = False
+                        net_state["copy_reset_job"] = None
+                        try:
+                            _draw_copy_icon()
+                        except tk.TclError:
+                            pass
+
+                    def _copy_ip(_e=None, val=ip_clean):
+                        try:
+                            clip_owner = parent if (parent is not None and parent.winfo_exists()) else show_net
+                            clip_owner.clipboard_clear()
+                            clip_owner.clipboard_append(val)
+                            clip_owner.update_idletasks()
+                        except tk.TclError:
+                            return
+                        prev_job = net_state.get("copy_reset_job")
+                        if prev_job is not None:
+                            try:
+                                show_net.after_cancel(prev_job)
+                            except (tk.TclError, RuntimeError):
+                                pass
+                        copy_state["copied"] = True
+                        try:
+                            _draw_copy_icon()
+                            net_state["copy_reset_job"] = show_net.after(1500, _reset_copy_icon)
+                        except (tk.TclError, RuntimeError):
+                            pass
+
+                    _draw_copy_icon()
+                    copy_btn.bind("<Enter>", _on_copy_enter)
+                    copy_btn.bind("<Leave>", _on_copy_leave)
+                    copy_btn.bind("<FocusIn>", _on_copy_focus_in)
+                    copy_btn.bind("<FocusOut>", _on_copy_focus_out)
+                    copy_btn.bind("<Button-1>", _copy_ip)
+                    copy_btn.bind("<Return>", _copy_ip)
+                    copy_btn.bind("<space>", _copy_ip)
+                    copy_btn.pack(side="left", padx=(6, 0))
 
                 tk.Frame(show_net, height=1, bg=p["border"]).pack(fill="x", padx=25)
 
@@ -5923,7 +7167,6 @@ class NetStatus:
                 ).pack(pady=6)
 
             else:
-                _center_window(420, 180)
                 print("NAT Status function failed. No internet connection")
 
                 tk.Label(
@@ -5951,19 +7194,25 @@ class NetStatus:
                 command=show_net.destroy
             ).pack(pady=(8, 12))
 
+            show_net.update_idletasks()
+            min_h = 270 if net_status["Connected"] else 180
+            target_h = max(min_h, show_net.winfo_reqheight() + 12)
+            _center_window(420, target_h)
+
         result_queue: "queue.Queue" = queue.Queue()
-        net_state = {"closed": False, "poll_job": None}
+        net_state = {"closed": False, "poll_job": None, "copy_reset_job": None}
 
         def on_close():
             if net_state["closed"]:
                 return
             net_state["closed"] = True
-            if net_state["poll_job"] is not None:
-                try:
-                    show_net.after_cancel(net_state["poll_job"])
-                except (tk.TclError, RuntimeError):
-                    pass
-                net_state["poll_job"] = None
+            for job_key in ("poll_job", "copy_reset_job"):
+                if net_state[job_key] is not None:
+                    try:
+                        show_net.after_cancel(net_state[job_key])
+                    except (tk.TclError, RuntimeError):
+                        pass
+                    net_state[job_key] = None
             try:
                 if show_net.winfo_exists():
                     show_net.destroy()
@@ -6315,3 +7564,623 @@ class SpeedTest:
         # Show only after the window is completely built
         _apply_dark_titlebar(show_speed)
         attach_native_modal(self.parent, show_speed)
+
+
+# ===== CLASS Ping Utility (ICMP + Optional TCP Port Ping) =====
+class PingTool:
+    _HOSTNAME_RE = re.compile(
+        r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
+    )
+    _IPV6_ZONE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+    def __init__(self, parent=None):
+        self.parent = parent
+        self.ping_win = None
+        self.log_buffer = io.StringIO()
+        self.logger = logging.getLogger("secuditor.ping")
+        self.text_handler = None
+        self.stop_event = threading.Event()
+
+    @classmethod
+    def parse_and_validate_target(cls, raw_target: str, raw_port: str = "", force_ipv6: bool = False):
+        """
+        Validate a user-supplied target (IPv4, IPv6, hostname, or host:port / [ipv6]:port)
+        and optional port. Returns (host, port_or_None) or raises ValueError.
+        """
+        text = (raw_target or "").strip()
+        if not text:
+            raise ValueError("Please enter a valid IP address or DNS hostname.")
+        if any(c.isspace() or ord(c) < 32 for c in text):
+            raise ValueError(f"Invalid target (whitespace or control characters not allowed): {text}")
+
+        # Strip URL scheme/path only when user explicitly pastes an http(s) URL
+        if "://" in text:
+            from urllib.parse import urlparse
+            parsed = urlparse(text)
+            if (parsed.scheme or "").lower() not in ("http", "https") or not parsed.hostname:
+                raise ValueError(f"Invalid URL or target host: {text}")
+            host = parsed.hostname
+            url_port = parsed.port
+        else:
+            host = text
+            url_port = None
+            if "/" in host or "\\" in host:
+                raise ValueError(f"Invalid target (paths/CIDR notation not supported): {text}")
+            # Handle [ipv6]:port
+            if host.startswith("["):
+                m = re.fullmatch(r"\[([^\]]+)\](?::(.*))?", host)
+                if not m:
+                    raise ValueError(f"Invalid IPv6 target: {text}")
+                host = m.group(1)
+                if m.group(2) is not None:
+                    if not m.group(2).isdigit():
+                        raise ValueError(f"Invalid TCP port: {m.group(2) or '(empty)'}")
+                    url_port = int(m.group(2))
+            elif host.count(":") == 1:
+                # Single colon -> host:port (multiple colons -> raw IPv6 address)
+                h_part, p_part = host.rsplit(":", 1)
+                if not p_part or not p_part.isdigit():
+                    raise ValueError(f"Invalid TCP port in target: {text}")
+                host = h_part
+                url_port = int(p_part)
+
+        host = host.strip()
+        if not host or len(host) > 255:
+            raise ValueError("Invalid target host.")
+        if host.startswith("-") or host.startswith(".") or ".." in host:
+            raise ValueError(f"Invalid hostname or IP address: {host}")
+
+        # Validate as IP address or RFC hostname (only IPv6 permits a valid %zone suffix)
+        ip_obj = None
+        if "%" in host:
+            ip_part, zone_part = host.split("%", 1)
+            try:
+                ip_obj = ipaddress.ip_address(ip_part)
+            except ValueError:
+                raise ValueError(f"Invalid hostname or IP address: {host}")
+            if ip_obj.version != 6:
+                raise ValueError(f"Invalid IP address: {host}")
+            if not cls._IPV6_ZONE_RE.fullmatch(zone_part):
+                raise ValueError(f"Invalid IPv6 zone identifier: {host}")
+        else:
+            try:
+                ip_obj = ipaddress.ip_address(host)
+            except ValueError:
+                ip_obj = None
+
+        if ip_obj is not None:
+            if force_ipv6 and ip_obj.version != 6:
+                raise ValueError(f"IPv6 option is enabled, but '{host}' is an IPv4 address.")
+        else:
+            # Reject malformed numeric/dotted-quad strings (e.g. 999.999.999.999, 1.2.3, 12345)
+            stripped_host = host.rstrip(".")
+            labels = stripped_host.split(".")
+            if all(lbl.isdigit() for lbl in labels) or (len(labels) > 1 and labels[-1].isdigit()):
+                raise ValueError(f"Invalid IP address: {host}")
+            if not cls._HOSTNAME_RE.fullmatch(host):
+                raise ValueError(f"Invalid hostname or IP address: {host}")
+
+        # Resolve optional port
+        port_str = (raw_port or "").strip()
+        port = None
+        if port_str:
+            if not port_str.isdigit():
+                raise ValueError(f"Invalid TCP port: {port_str}")
+            port = int(port_str)
+        elif url_port is not None:
+            port = url_port
+
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError(f"TCP port must be between 1 and 65535 (got {port}).")
+
+        return host, port
+
+    @staticmethod
+    def _run_tcp_ping(
+        host: str,
+        port: int,
+        count: Optional[int],
+        force_ipv6: bool,
+        stop_event,
+        logger,
+        pre_resolved=None,
+    ):
+        """Pure-socket TCP connect ping (works even when ICMP is firewalled)."""
+        if pre_resolved:
+            infos = pre_resolved
+        else:
+            family = socket.AF_INET6 if force_ipv6 else socket.AF_UNSPEC
+            try:
+                infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+            except socket.gaierror as e:
+                logger.error(f"DNS resolution failed for {host}: {e}")
+                return
+
+        if not infos:
+            logger.error(f"No address records found for {host}")
+            return
+
+        af, socktype, proto, _canon, sockaddr = infos[0]
+        resolved_ip = sockaddr[0]
+        mode_desc = "Continuous" if count is None else f"{count} probes"
+        logger.info(f"TCP Ping {host} [{resolved_ip}]:{port} ({mode_desc}, timeout=2000ms)")
+        logger.info("")
+
+        sent = 0
+        received = 0
+        rtts = []
+
+        seq = 0
+        while not stop_event.is_set():
+            if count is not None and seq >= count:
+                break
+            seq += 1
+            sent += 1
+            s = socket.socket(af, socktype, proto)
+            s.settimeout(2.0)
+            t0 = time.perf_counter()
+            try:
+                s.connect(sockaddr)
+                rtt_ms = (time.perf_counter() - t0) * 1000.0
+                received += 1
+                rtts.append(rtt_ms)
+                logger.info(f"Reply from {resolved_ip}:{port}  seq={seq}  status=OPEN  time={rtt_ms:.2f} ms")
+            except socket.timeout:
+                logger.info(f"Request timed out ({resolved_ip}:{port})  seq={seq}")
+            except ConnectionRefusedError:
+                rtt_ms = (time.perf_counter() - t0) * 1000.0
+                logger.info(
+                    f"Reply from {resolved_ip}:{port}  seq={seq}  status=CLOSED (RST)  time={rtt_ms:.2f} ms"
+                )
+            except OSError as e:
+                logger.info(f"Connect error ({resolved_ip}:{port})  seq={seq}: {e}")
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+            if count is not None and seq >= count:
+                break
+            stop_event.wait(1.0)
+
+        lost = sent - received
+        loss_pct = (lost / sent * 100.0) if sent else 0.0
+        logger.info("")
+        logger.info(f"TCP Ping statistics for {resolved_ip}:{port}:")
+        logger.info(f"    Probes: Sent = {sent}, Connected = {received}, Failed = {lost} ({loss_pct:.0f}% loss)")
+        if rtts:
+            logger.info(
+                f"    RTT (ms): Minimum = {min(rtts):.2f} ms, Maximum = {max(rtts):.2f} ms, "
+                f"Average = {sum(rtts) / len(rtts):.2f} ms"
+            )
+
+    @staticmethod
+    def _run_icmp_ping(host: str, count: Optional[int], force_ipv6: bool, stop_event, logger, proc_holder: dict):
+        """Stream native System32 PING.EXE output line-by-line (read-only, hidden console)."""
+        if IS_WINDOWS:
+            ping_exe = _system_exe("ping")
+            cmd = [ping_exe]
+            if force_ipv6:
+                cmd.append("-6")
+            cmd.extend(["-w", "2000"])
+            if count is None:
+                cmd.append("-t")
+            else:
+                cmd.extend(["-n", str(count)])
+            cmd.append(host)
+        else:
+            cmd = ["ping"]
+            if force_ipv6:
+                cmd.append("-6")
+            if count is not None:
+                cmd.extend(["-c", str(count)])
+            cmd.append(host)
+
+        mode_desc = "Continuous" if count is None else f"{count} packets"
+        logger.info(f"ICMP Ping {host} ({mode_desc})")
+
+        popen_kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "shell": False,
+            "env": _safe_subproc_env(),
+        }
+        popen_kwargs.update(_subproc_kwargs_hide_window())
+
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except Exception as e:
+            logger.error(f"Failed to start ping: {e}")
+            return
+
+        proc_holder["proc"] = proc
+        proc_done = threading.Event()
+
+        def _stopper():
+            while not proc_done.is_set():
+                if stop_event.wait(0.1):
+                    break
+            if not proc_done.is_set() and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_stopper, daemon=True, name="Ping-Stopper").start()
+
+        try:
+            assert proc.stdout is not None
+            for raw_line in iter(proc.stdout.readline, b""):
+                if stop_event.is_set():
+                    break
+                try:
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError:
+                    line = raw_line.decode("oem" if IS_WINDOWS else "latin-1", errors="replace")
+                cleaned = line.rstrip("\r\n")
+                logger.info(cleaned)
+        finally:
+            proc_done.set()
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            proc_holder["proc"] = None
+
+    def run(self, parent_geom=None):
+        if _bring_window_to_front(self.ping_win):
+            return self.ping_win
+        ping_win = _create_centered_tool_window(
+            self.parent,
+            "Advanced Ping",
+            width=1024,
+            height=500,
+            parent_geom=parent_geom,
+        )
+        self.ping_win = ping_win
+
+        session_id = uuid.uuid4().hex[:8]
+        log_level, log_file = _parse_log_cli_args()
+        win_log_buffer = _ThreadSafeLogBuffer()
+        self.log_buffer = win_log_buffer
+
+        win_logger = setup_logger(
+            f"secuditor.ping.{session_id}",
+            level=log_level,
+            logfile=log_file,
+            log_buffer=win_log_buffer,
+        )
+        self.logger = win_logger
+
+        ui_queue: "queue.Queue" = queue.Queue()
+        win_text_handler = _QueueTextLogHandler(ui_queue)
+        win_logger.addHandler(win_text_handler)
+        self.text_handler = win_text_handler
+
+        win_stop_event = threading.Event()
+        self.stop_event = win_stop_event
+
+        win_state = {
+            "thread": None,
+            "run_stop_event": None,
+            "run_id": 0,
+            "closed": False,
+            "poll_job": None,
+            "proc_holder": {"proc": None},
+        }
+
+        # Top bold status bar
+        status_var = tk.StringVar(value="Ready")
+        ttk.Label(
+            ping_win,
+            textvariable=status_var,
+            style="StatusBold.TLabel",
+        ).pack(side="top", pady=(10, 4))
+
+        # Target & options row (compact, centered)
+        ctrl_frame = ttk.Frame(ping_win)
+        ctrl_frame.pack(side="top", pady=(2, 4))
+
+        ttk.Label(ctrl_frame, text="Target (IP or DNS):").pack(side="left", padx=(0, 5))
+        target_var = tk.StringVar(value="1.1.1.1")
+        target_entry = ttk.Entry(ctrl_frame, textvariable=target_var, width=42)
+        target_entry.pack(side="left", padx=(0, 12))
+
+        ttk.Label(ctrl_frame, text="Count:").pack(side="left", padx=(0, 4))
+        count_var = tk.StringVar(value="4")
+        count_combo = ttk.Combobox(
+            ctrl_frame,
+            textvariable=count_var,
+            values=("4", "8", "16", "Continuous"),
+            width=11,
+            state="readonly",
+        )
+        count_combo.pack(side="left", padx=(0, 10))
+
+        ttk.Label(ctrl_frame, text="TCP Port (opt):").pack(side="left", padx=(0, 4))
+        port_var = tk.StringVar(value="")
+        port_entry = ttk.Entry(ctrl_frame, textvariable=port_var, width=7)
+        port_entry.pack(side="left", padx=(0, 10))
+
+        ipv6_var = tk.BooleanVar(value=False)
+        ipv6_chk = ttk.Checkbutton(ctrl_frame, text="IPv6", variable=ipv6_var)
+        ipv6_chk.pack(side="left")
+
+        # Reserve bottom buttons BEFORE output box so buttons are never clipped
+        buttons = ttk.Frame(ping_win)
+        buttons.pack(side="bottom", pady=(4, 10))
+
+        # Output log area (default TkFixedFont)
+        txt = _create_scrolled_log_text(ping_win, height=18, pady=(4, 6))
+
+        def _set_controls_state(running: bool):
+            state_idle = "disabled" if running else "normal"
+            btn_start["state"] = "disabled" if running else "normal"
+            btn_stop["state"] = "normal" if running else "disabled"
+            target_entry["state"] = state_idle
+            port_entry["state"] = state_idle
+            count_combo["state"] = "disabled" if running else "readonly"
+            ipv6_chk["state"] = state_idle
+
+        def ping_worker(host, port, count, force_ipv6, run_stop_event, run_id):
+            start_time = time.time()
+            domain_error = None
+            try:
+                # Resolve non-IP hostnames upfront so invalid/unresolvable domains return a clean error
+                is_ip_literal = False
+                try:
+                    ipaddress.ip_address(host.split("%", 1)[0])
+                    is_ip_literal = True
+                except ValueError:
+                    is_ip_literal = False
+
+                resolved_tcp_infos = None
+                if not is_ip_literal:
+                    fam = socket.AF_INET6 if force_ipv6 else socket.AF_UNSPEC
+                    sock_type = socket.SOCK_STREAM if port is not None else 0
+                    try:
+                        infos = socket.getaddrinfo(host, port or 0, fam, sock_type)
+                        if not infos:
+                            raise socket.gaierror("No DNS records returned")
+                        if port is not None:
+                            resolved_tcp_infos = infos
+                    except socket.gaierror:
+                        if not run_stop_event.is_set():
+                            if force_ipv6:
+                                domain_error = f"Invalid or unresolvable domain: '{host}' (no IPv6/AAAA record found)."
+                            else:
+                                domain_error = f"Invalid or unresolvable domain: '{host}' (DNS lookup failed)."
+                            win_logger.error(f"Error: {domain_error}")
+                        return
+
+                if run_stop_event.is_set():
+                    return
+
+                win_logger.info("Advanced Ping Log")
+                win_logger.info("")
+                if port is not None:
+                    self._run_tcp_ping(
+                        host,
+                        port,
+                        count,
+                        force_ipv6,
+                        run_stop_event,
+                        win_logger,
+                        pre_resolved=resolved_tcp_infos,
+                    )
+                else:
+                    self._run_icmp_ping(
+                        host, count, force_ipv6, run_stop_event, win_logger, win_state["proc_holder"]
+                    )
+            except Exception as e:
+                win_logger.error(f"Ping error: {e}")
+            finally:
+                if domain_error is None:
+                    elapsed = time.time() - start_time
+                    win_logger.info("")
+                    win_logger.info(f"Ping completed in {elapsed:.1f}s")
+                ui_queue.put(("done", (run_id, run_stop_event.is_set(), domain_error)))
+
+        def start_ping(_event=None):
+            if win_state["thread"] and win_state["thread"].is_alive():
+                return
+
+            force_ipv6 = bool(ipv6_var.get())
+            try:
+                host, port = self.parse_and_validate_target(
+                    target_var.get(),
+                    port_var.get(),
+                    force_ipv6=force_ipv6,
+                )
+            except ValueError as e:
+                status_var.set("Invalid input")
+                err_line = f"Error: {e}\n"
+                txt.config(state="normal")
+                txt.delete("1.0", "end")
+                txt.insert("end", err_line)
+                txt.config(state="disabled")
+                win_log_buffer.clear()
+                win_log_buffer.write(err_line)
+                messagebox.showerror("Invalid Input", str(e), parent=ping_win)
+                return
+
+            raw_count = count_var.get().strip()
+            count = None if raw_count.lower() == "continuous" else int(raw_count)
+
+            txt.config(state="normal")
+            txt.delete("1.0", "end")
+            txt.config(state="disabled")
+            win_log_buffer.clear()
+
+            run_stop_event = threading.Event()
+            win_state["run_stop_event"] = run_stop_event
+            win_state["run_id"] += 1
+            current_run_id = win_state["run_id"]
+            self.stop_event = run_stop_event
+
+            _set_controls_state(running=True)
+            status_var.set("Pinging...")
+
+            t = threading.Thread(
+                target=ping_worker,
+                args=(host, port, count, force_ipv6, run_stop_event, current_run_id),
+                daemon=True,
+                name="Ping-Worker",
+            )
+            win_state["thread"] = t
+            t.start()
+
+        def stop_ping():
+            if win_state["run_stop_event"] is not None:
+                win_state["run_stop_event"].set()
+            proc = win_state["proc_holder"].get("proc")
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                if ping_win.winfo_exists():
+                    status_var.set("Stopping...")
+                    btn_stop["state"] = "disabled"
+            except tk.TclError:
+                pass
+
+        def clear_output():
+            if win_state["thread"] and win_state["thread"].is_alive():
+                return
+            txt.config(state="normal")
+            txt.delete("1.0", "end")
+            txt.config(state="disabled")
+            win_log_buffer.clear()
+            status_var.set("Ready")
+
+        def export_logs():
+            _export_log_buffer(
+                ping_win,
+                "Export Ping Log",
+                win_log_buffer,
+                handle_errors=True,
+            )
+
+        target_entry.bind("<Return>", start_ping)
+        port_entry.bind("<Return>", start_ping)
+
+        btn_start = ttk.Button(buttons, text="Start", command=start_ping)
+        btn_start.grid(row=0, column=0, padx=5)
+
+        btn_stop = ttk.Button(buttons, text="Stop", command=stop_ping, state="disabled")
+        btn_stop.grid(row=0, column=1, padx=5)
+
+        btn_clear = ttk.Button(buttons, text="Clear", command=clear_output)
+        btn_clear.grid(row=0, column=2, padx=5)
+
+        btn_export = ttk.Button(buttons, text="Export Logs", command=export_logs)
+        btn_export.grid(row=0, column=3, padx=5)
+
+        def drain_ui_queue():
+            if win_state["closed"]:
+                return
+            try:
+                if not ping_win.winfo_exists():
+                    win_state["closed"] = True
+                    return
+
+                log_batch = []
+                done_payload = None
+                while True:
+                    try:
+                        kind, payload = ui_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if kind == "log":
+                        log_batch.append(payload)
+                    elif kind == "done":
+                        done_payload = payload
+
+                if log_batch:
+                    txt.config(state="normal")
+                    txt.insert("end", "\n".join(log_batch) + "\n")
+                    txt.see("end")
+                    txt.config(state="disabled")
+
+                if done_payload is not None:
+                    finished_run_id, was_stopped, domain_error = done_payload
+                    if finished_run_id == win_state["run_id"]:
+                        _set_controls_state(running=False)
+                        if domain_error and not was_stopped:
+                            status_var.set("Invalid domain")
+                            messagebox.showerror("Invalid Domain", domain_error, parent=ping_win)
+                        else:
+                            status_var.set("Stopped" if was_stopped else "Finished")
+
+                win_state["poll_job"] = ping_win.after(40, drain_ui_queue)
+            except (tk.TclError, RuntimeError):
+                win_state["closed"] = True
+
+        def on_close():
+            if win_state["closed"]:
+                return
+            win_state["closed"] = True
+
+            if win_state["poll_job"] is not None:
+                try:
+                    ping_win.after_cancel(win_state["poll_job"])
+                except (tk.TclError, RuntimeError):
+                    pass
+                win_state["poll_job"] = None
+
+            win_stop_event.set()
+            if win_state["run_stop_event"] is not None:
+                win_state["run_stop_event"].set()
+            proc = win_state["proc_holder"].get("proc")
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+            _close_logger_handlers(win_logger)
+            if self.text_handler is win_text_handler:
+                self.text_handler = None
+            if self.ping_win is ping_win:
+                self.ping_win = None
+
+            try:
+                if ping_win.winfo_exists():
+                    ping_win.destroy()
+            except (tk.TclError, RuntimeError):
+                pass
+
+        ping_win.protocol("WM_DELETE_WINDOW", on_close)
+        ping_win.bind("<Destroy>", lambda e: on_close() if e.widget is ping_win else None)
+
+        win_state["poll_job"] = ping_win.after(40, drain_ui_queue)
+
+        _apply_dark_titlebar(ping_win)
+        ping_win.deiconify()
+        ping_win.lift()
+        ping_win.focus_force()
+        target_entry.focus_set()
+
+        return ping_win
+

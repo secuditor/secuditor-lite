@@ -9,18 +9,48 @@ import os
 import posixpath
 import re
 import sqlite3
+import ssl
 import sys
 import time
 from pathlib import Path
 from urllib.parse import urlparse, unquote
 
 import requests
+from requests.adapters import HTTPAdapter
+
+
+class _LoaderHybridSSLAdapter(HTTPAdapter):
+    """Verify HTTPS against both the Windows OS trust store and certifi CA bundle."""
+
+    def _build_ssl_context(self):
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx.load_verify_locations(cafile=certifi.where())
+        except Exception:
+            pass
+        return ctx
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["ssl_context"] = self._build_ssl_context()
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, *args, **kwargs):
+        kwargs["ssl_context"] = self._build_ssl_context()
+        return super().proxy_manager_for(*args, **kwargs)
+
+
+def _new_hybrid_session():
+    session = requests.Session()
+    session.mount("https://", _LoaderHybridSSLAdapter())
+    return session
+
 
 # ===== CENTRAL APP CONFIGURATION (data/configuration.json) =====
 _DEFAULT_CONFIG = {
     "app": {
         "name": "Secuditor Lite",
-        "version": "2.4.6",
+        "version": "2.5.0",
         "copyright": "Copyright © 2026 Menahem Levinski. All rights reserved.",
         "default_theme": "light",
     },
@@ -35,7 +65,7 @@ _DEFAULT_CONFIG = {
         "version_url": "https://updates.secuditor.com/version.json",
         "oui_version_url": "https://updates.secuditor.com/oui-version.json",
         "oui_csv_url": "https://updates.secuditor.com/oui.csv",
-        "oui_client_version": "4.6",
+        "oui_client_version": "5.0",
     },
 }
 
@@ -167,14 +197,14 @@ def _read_resource (timeout=4):
         "User-Agent": get_client_user_agent(),
     }
 
-    response = requests.get(
-        OUI_RESOURCE_URL,
-        headers=headers,
-        timeout=timeout,
-    )
-
-    response.raise_for_status()
-    resource = response.json()
+    with _new_hybrid_session() as session:
+        response = session.get(
+            OUI_RESOURCE_URL,
+            headers=headers,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        resource = response.json()
     if not isinstance(resource, dict):
         raise ValueError("Invalid OUI resource payload")
 
@@ -301,7 +331,7 @@ def get_oui_version():
             continue
     return None
 
-def update_oui_cache(timeout=8):
+def update_oui_cache(timeout=4):
     """
     Update the local OUI database if the remote version differs.
     Returns True if an update was installed, False otherwise.
@@ -320,13 +350,14 @@ def update_oui_cache(timeout=8):
             f"(cached: {cached_version or 'none'}, server: {version})."
         )
 
-        response = requests.get(
-            url,
-            headers={"User-Agent": get_client_user_agent()},
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        content = response.content
+        with _new_hybrid_session() as session:
+            response = session.get(
+                url,
+                headers={"User-Agent": get_client_user_agent()},
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            content = response.content
 
         actual_hash = hashlib.sha256(content).hexdigest()
         if actual_hash != expected_hash:

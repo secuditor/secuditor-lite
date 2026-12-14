@@ -22,13 +22,6 @@ Copyright (c) 1996-2025 Mark Hammond
 Source: https://github.com/mhammond/pywin32/
 
 ------------------------------------------------------------
-WMI (Python WMI library)
-------------------------------------------------------------
-MIT License
-Copyright (c) 2006-2025 Tim Golden
-Source: https://pypi.org/project/WMI/
-
-------------------------------------------------------------
 Requests
 ------------------------------------------------------------
 Apache License 2.0
