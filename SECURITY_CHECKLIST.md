@@ -57,15 +57,15 @@ For complete and accurate results, the tool should be run with **administrator p
 
 ### 🔍 LAN Discovery & Traffic Flow (Toolbar)
 - IPv4-based incremental local network device discovery (filtering virtual/Hyper-V/WSL switches)
-- MAC address vendor identification using a local OUI database
-- Optimized detection of common Windows, Active Directory, and network infrastructure TCP/UDP services via deduplicated, protocol-valid probes
-- Hybrid kernel-based ETW (`Microsoft-Windows-Kernel-Network`) and `psutil` network traffic flow analysis with expandable outbound entries, nested `[HEADER]` details, correlated `[IN]` response logs, and `Select All` (`Ctrl+A`) support
+- MAC address vendor identification using a local OUI database, periodically updated from our secure server
+- Optimized detection of common Windows, Active Directory, and network infrastructure TCP/UDP services
+- Hybrid kernel-based Event Tracing for Windows (ETW) and `psutil` network traffic flow analysis with expandable outbound entries
 - Identification of active connections and potentially unusual network activity
 
 ---
 
 ### 📡 Ping Utility (Toolbar)
-- Native System32 `PING.EXE` ICMP ping and optional TCP port connect ping (`ICMP` / `TCP`) with IPv6 support and Count / Continuous modes
+- Native System32 PING.EXE ICMP and optional TCP connection ping (ICMP / TCP) with IPv6 support and Count / Continuous modes
 - Strict target, port, IPv6 zone, and upfront DNS validation with inline and dialog error reporting, live streaming output, and log export
 
 ---
@@ -80,7 +80,7 @@ For complete and accurate results, the tool should be run with **administrator p
 ### 🔎 File Integrity Scanner / Filescan (Toolbar)
 - Strictly read-only streaming cryptographic hash computation (`SHA-256`, `SHA-1`, `MD5`) and Shannon entropy analysis
 - Origin & NTFS stream inspection: Mark-of-the-Web (`:Zone.Identifier` ZoneId, HostUrl, ReferrerUrl) and unexpected Alternate Data Streams (ADS) via `FindFirstStreamW`
-- Filename & magic-byte spoofing checks: Unicode BiDi/RLO overrides, double extensions, and PE/ELF/PDF extension vs. content mismatches
+- Filename & magic-byte spoofing checks: Unicode BiDi/RLO overrides, double extensions, PE/ELF/PDF extension vs. content mismatches
 - Native `WinVerifyTrust` digital signature verification, Windows System Catalog (`CatRoot`), and MSIX `CodeIntegrity.cat` with certificate signer, issuer, thumbprint, validity, and timestamp details
 - Static PE analysis: architecture, subsystem, compile timestamp, `VS_VERSIONINFO` metadata & `OriginalFilename` masquerading detection, PE exploit mitigations (CFG, Force Integrity), RWX/packer sections, per-section entropy, and PE overlay size/entropy detection
 - Optional user-initiated hash-only VirusTotal lookup link (never uploads files)
@@ -163,7 +163,7 @@ For complete and accurate results, the tool should be run with **administrator p
 
 ---
 
-### 🪟 Windows Environment Integrity
+### 🧬 Windows Environment Integrity
 - Registry Environment hives (`HKLM\...\Environment`, `HKCU\Environment`, `HKCU\Volatile Environment`) and System Environment key DACL writability check
 - System & User `PATH` integrity: non-admin writable directories (including NULL DACL and Object ACE evaluation), relative paths, UNC/mapped network paths, empty/duplicate/nonexistent entries, and unresolved `%VAR%` references
 - Critical Windows Variables validation (`SystemRoot`, `WINDIR`, `SystemDrive`, `ComSpec`, `PATHEXT`)
@@ -207,6 +207,6 @@ For complete and accurate results, the tool should be run with **administrator p
 ---
 
 ### 📊 Summary Report & MITRE ATT&CK Mapping
-- Structured 28-element security posture table with Pass / Fail / N/A results and Fail-only `MITRE ATT&CK (Related Scenarios)` technique mapping
+- Structured 28-element security posture table with Pass / Fail / N/A results and `MITRE ATT&CK (Related Scenarios)` technique mapping
 - Clickable section jump links (including `Credential Security` → `Credential Integrity`, `Network Shares` → `Shares Mapping`, `Windows Environment` → `Windows Environment`), targeted bold-red alert markers
 - **Report Building** export modal supporting both self-contained, offline, Dark/Light theme-matched **HTML (Colored)** reports (print/PDF-ready with results distribution bar) and plain-text **TXT (Plain)** reports
