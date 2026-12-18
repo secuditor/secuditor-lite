@@ -21,7 +21,7 @@ SOFTWARE.
 
 2. Secuditor Branding
 The Secuditor name, logos, and other original branding elements are not included in the rights granted by this MIT License.
-This license does not grant permission to use the Secuditor name, logos, or other branding elements in connection with modified or redistributed versions of the Software without prior written permission.
+This license does not grant permission to use the Secuditor name, logos, or other branding elements in connection with modified or redistributed versions of the Software.
 The MIT License does not grant trademark rights or permission to use the Secuditor name or logos in a manner that falsely implies official status, endorsement, or affiliation.
 This section does not restrict the rights granted under the MIT License to use, modify, and redistribute the Software itself.
 
