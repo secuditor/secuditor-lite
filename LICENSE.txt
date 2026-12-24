@@ -1,6 +1,7 @@
 Copyright (c) 2026 Menahem Levinski
 
 1. MIT License
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -20,6 +21,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 2. Secuditor Branding
+
 The Secuditor name, logos, and other original branding elements are not included 
 in the rights granted by this MIT License. This license does not grant permission 
 to use the Secuditor name, logos, or other branding elements in connection with 
@@ -31,6 +33,7 @@ or affiliation. This section does not restrict the rights granted under the
 MIT License to use, modify, and redistribute the Software itself.
 
 3. Third-Party Components
+
 This Software includes third-party open-source components, libraries, and icons that 
 are licensed separately. Their use and redistribution are subject to the terms of 
 their respective licenses. 
