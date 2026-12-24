@@ -124,7 +124,7 @@ Switch between them directly from the toolbar.
 ## Getting Started – Windows Release
 
 ### 1️⃣ Download
-- #### [Latest release](https://github.com/secuditor/secuditor-lite/releases
+- #### [Latest release](https://github.com/secuditor/secuditor-lite/releases)
 
 ### 2️⃣ Extract & Run
 - Unzip the file
