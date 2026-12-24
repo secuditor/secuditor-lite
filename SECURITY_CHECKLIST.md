@@ -1,4 +1,4 @@
-# Secuditor Lite 2.5.0 – Security Checks & Diagnostics
+# Secuditor Lite 2.5.1 – Security Checks & Diagnostics
 
 This file lists the structured security audit checks and built-in diagnostic utilities that **Secuditor Lite** provides on Windows systems, helping identify misconfigurations, exposures, and potential risks across **endpoint, network, and operational security layers**.
 
@@ -51,7 +51,7 @@ For complete and accurate results, the tool should be run with **administrator p
 - Default gateway IPv4/IPv6 discovery, ICMP ping check, network CIDR, and interface MTU
 - Gateway MAC resolution, OUI vendor lookup, and HTTP/WebGUI fingerprint classification
 - Exposed gateway management port scan (FTP, SSH, Telnet, HTTP, HTTPS, SMB, WinBox, alt-HTTP, etc.)
-- Gateway proxy indicator, NAT check (api.ipify.org), VPN interface detection, and public IP identification
+- Gateway proxy indicator, NAT check (`test.secuditor.com/net-info` with `api.ipify.org` fallback), VPN interface detection, and public IP identification
 
 ---
 

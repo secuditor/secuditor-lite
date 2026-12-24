@@ -63,8 +63,6 @@
 	"invoke-restmethod",
 	"start-bitstransfer",
 	"webclient",
-	"net.webclient",
-	"system.net.webclient",
 
 	"set-executionpolicy",
 
@@ -269,7 +267,6 @@
   
   "suspicious_executable_locations": [
     "\\appdata\\roaming\\",
-    "\\appdata\\local\\temp\\",
     "\\temp\\",
     "\\downloads\\",
     "\\desktop\\",
@@ -283,11 +280,10 @@
     "\\appdata\\local\\microsoft\\windows\\inetcache\\",
     "\\appdata\\local\\microsoft\\windows\\iedownloads\\",
     "\\appdata\\local\\packages\\",
-    "\\windows\\temp\\",
     "\\windows\\tracing\\",
-	"\\windows\\debug\\",
-	"\\windows\\fonts\\",
-	"\\windows\\help\\",
+    "\\windows\\debug\\",
+    "\\windows\\fonts\\",
+    "\\windows\\help\\",
     "\\windows\\tasks\\"
   ],
 
@@ -341,7 +337,7 @@
 	"searchapp.exe",
 	"crossdeviceresume.exe",
 	"crossdeviceservice.exe",
-	"MicrosoftStartFeedProvider.exe",
+    "microsoftstartfeedprovider.exe",
 	"phoneexperiencehost.exe",
 	"widgetservice.exe",
 	"widgetboard.exe",
@@ -562,7 +558,6 @@
     "{sysdrive}Windows\\NTDS\\*.edb",
 
     "{sysdrive}Windows\\SYSVOL",
-    "{sysdrive}Windows\\SYSVOL\\domain\\Policies",
 	"{sysdrive}Windows\\Panther\\Unattend.xml",
 	"{sysdrive}Windows\\Panther\\sysprep.xml",
 	
@@ -735,10 +730,7 @@
     "IBM Security",
     "Netskope",
     "Websense",
-    "McAfee Network Security",
-	"Cloudflare Gateway",
-    "Forcepoint Web Security",
-    "Symantec Web Security",
+    "Cloudflare Gateway",
     "Trellix",
     "WatchGuard",
     "SonicWall",

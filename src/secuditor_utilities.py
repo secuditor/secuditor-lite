@@ -288,17 +288,19 @@ from typing import List, Dict, Iterable, Optional
 from tkinter import ttk, filedialog, messagebox
 
 import psutil
-import requests
 import secuditor_loader
 from secuditor_loader import get_config_value
 
 # Sync initial theme mode from data/configuration.json (with safe 'light' fallback)
 set_theme_mode(get_config_value("app", "default_theme", "light"))
 
-# --- Speed Test ---
-TEST_FILE_URL = "https://test.secuditor.com/speedtest.png"
+# --- Speed Test & Edge Telemetry ---
+SPEEDTEST_BASE_URL = "https://test.secuditor.com"
+SPEEDTEST_PING_URL = f"{SPEEDTEST_BASE_URL}/ping"
+SPEEDTEST_DATA_URL = f"{SPEEDTEST_BASE_URL}/speedtest"
+TEST_FILE_URL = f"{SPEEDTEST_BASE_URL}/speedtest.png"
+NET_INFO_URL = f"{SPEEDTEST_BASE_URL}/net-info"
 THREADS = 4
-REPEATS = 8
 
 # ======= LAN scanning configs =======
 # Default common ports to check quickly (sorted, high-signal Windows/AD/LAN coverage)
@@ -480,6 +482,8 @@ def _system_exe(name: str) -> str:
             candidate = os.path.join(directory, candidate_name)
             if os.path.isfile(candidate):
                 return candidate
+    if base.lower().endswith(".dll"):
+        raise FileNotFoundError(f"System DLL not found in System32: {name}")
     return name
 
 def _safe_subproc_env(extra_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -1584,11 +1588,13 @@ class _EtwNetworkCapture:
 
     def process(self):
         """Block in ProcessTrace until stop() is called or stop_event is set."""
-        if not self._trace_handle:
-            return
+        with self._lock:
+            if self._stopped or not self._trace_handle:
+                return
+            th = self._trace_handle
         st = self._ensure_structs()
         ctypes = st["ctypes"]
-        handle_arr = (ctypes.c_uint64 * 1)(self._trace_handle)
+        handle_arr = (ctypes.c_uint64 * 1)(th)
         st["advapi32"].ProcessTrace(handle_arr, 1, None, None)
 
     def stop(self):
@@ -3717,13 +3723,6 @@ class LanScanner:
 
         return devices
 
-    # --- Define private IP check ---
-    def is_private_ip(self, ip: str) -> bool:
-        try:
-            return ipaddress.ip_address(ip).is_private
-        except ValueError:
-            return False
-
     @staticmethod
     def _get_interface_ipv4_subnet(
         interface: Optional[str],
@@ -4758,32 +4757,33 @@ class WifiAuditor:
                         h_client, ctypes.byref(guid_copy), 7, None,
                         ctypes.byref(data_size), ctypes.byref(p_conn), None,
                     )
-                    if q_rc == 0 and p_conn.value and data_size.value >= ctypes.sizeof(_WLAN_CONNECTION_ATTRIBUTES):
+                    if q_rc == 0 and p_conn.value:
                         try:
-                            conn = _WLAN_CONNECTION_ATTRIBUTES.from_address(p_conn.value)
-                            assoc = conn.wlanAssociationAttributes
-                            sec = conn.wlanSecurityAttributes
-                            ssid_len = min(int(assoc.dot11Ssid.uSSIDLength), 32)
-                            ssid = cls._sanitize_ssid(bytes(assoc.dot11Ssid.ucSSID[:ssid_len]))
-                            bssid = cls._format_bssid(assoc.dot11Bssid)
-                            auth = cls._AUTH_NAMES.get(sec.dot11AuthAlgorithm, f"Auth({sec.dot11AuthAlgorithm})")
-                            cipher = cls._CIPHER_NAMES.get(sec.dot11CipherAlgorithm, f"Cipher({sec.dot11CipherAlgorithm})")
-                            phy = cls._PHY_NAMES.get(assoc.dot11PhyType, f"PHY({assoc.dot11PhyType})")
-                            grade, risk = cls._grade_security(auth, cipher)
-                            result["current_connections"].append({
-                                "adapter": desc,
-                                "ssid": ssid,
-                                "bssid": bssid,
-                                "vendor": cls._lookup_bssid_vendor(bssid, oui_db),
-                                "auth": auth,
-                                "cipher": cipher,
-                                "grade": grade,
-                                "risk": risk,
-                                "signal_pct": int(assoc.wlanSignalQuality),
-                                "phy": phy,
-                                "rx_mbps": round(assoc.ulRxRate / 1000.0, 1),
-                                "tx_mbps": round(assoc.ulTxRate / 1000.0, 1),
-                            })
+                            if data_size.value >= ctypes.sizeof(_WLAN_CONNECTION_ATTRIBUTES):
+                                conn = _WLAN_CONNECTION_ATTRIBUTES.from_address(p_conn.value)
+                                assoc = conn.wlanAssociationAttributes
+                                sec = conn.wlanSecurityAttributes
+                                ssid_len = min(int(assoc.dot11Ssid.uSSIDLength), 32)
+                                ssid = cls._sanitize_ssid(bytes(assoc.dot11Ssid.ucSSID[:ssid_len]))
+                                bssid = cls._format_bssid(assoc.dot11Bssid)
+                                auth = cls._AUTH_NAMES.get(sec.dot11AuthAlgorithm, f"Auth({sec.dot11AuthAlgorithm})")
+                                cipher = cls._CIPHER_NAMES.get(sec.dot11CipherAlgorithm, f"Cipher({sec.dot11CipherAlgorithm})")
+                                phy = cls._PHY_NAMES.get(assoc.dot11PhyType, f"PHY({assoc.dot11PhyType})")
+                                grade, risk = cls._grade_security(auth, cipher)
+                                result["current_connections"].append({
+                                    "adapter": desc,
+                                    "ssid": ssid,
+                                    "bssid": bssid,
+                                    "vendor": cls._lookup_bssid_vendor(bssid, oui_db),
+                                    "auth": auth,
+                                    "cipher": cipher,
+                                    "grade": grade,
+                                    "risk": risk,
+                                    "signal_pct": int(assoc.wlanSignalQuality),
+                                    "phy": phy,
+                                    "rx_mbps": round(assoc.ulRxRate / 1000.0, 1),
+                                    "tx_mbps": round(assoc.ulTxRate / 1000.0, 1),
+                                })
                         finally:
                             wlan.WlanFreeMemory(p_conn)
                     elif q_rc == 5:
@@ -6249,18 +6249,38 @@ class FileChecker:
             "pe": pe_info,
         }
 
+    @staticmethod
+    def _sanitize_report_text(val) -> str:
+        """Strip ANSI escapes, C0/C1 control chars, and Unicode BiDi overrides from untrusted file metadata."""
+        if val is None:
+            return ""
+        s = str(val)
+        s = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", s)
+        out = []
+        for ch in s:
+            cp = ord(ch)
+            if cp < 0x20 or (0x7F <= cp <= 0x9F):
+                if ch in ("\r", "\n", "\t"):
+                    out.append(" ")
+                continue
+            if (0x202A <= cp <= 0x202E) or (0x2066 <= cp <= 0x2069) or cp in (0x200E, 0x200F, 0x061C):
+                continue
+            out.append(ch)
+        return "".join(out)
+
     @classmethod
     def format_inspection_report(cls, data: dict) -> List[str]:
         """Format file inspection results into a structured, readable report."""
+        s = cls._sanitize_report_text
         lines: List[str] = []
         lines.append("File Overview:")
-        lines.append(f"  Name:        {data['name']}")
-        lines.append(f"  Path:        {data['path']}")
-        lines.append(f"  Type:        {data['file_type']}")
+        lines.append(f"  Name:        {s(data['name'])}")
+        lines.append(f"  Path:        {s(data['path'])}")
+        lines.append(f"  Type:        {s(data['file_type'])}")
         lines.append(f"  Size:        {data['size_str']}")
         lines.append(f"  Modified:    {data['modified_utc']}")
         for alert in (data.get("name_alerts") or []):
-            lines.append(f"  [!] {alert}")
+            lines.append(f"  [!] {s(alert)}")
         lines.append("")
 
         lines.append("Cryptographic Hashes:")
@@ -6275,11 +6295,11 @@ class FileChecker:
         if motw or ads_streams:
             lines.append("Origin & NTFS Streams (MotW / ADS):")
             if motw:
-                lines.append(f"  Mark-of-Web: ZoneId={motw.get('zone_id', '?')} ({motw.get('zone_label', 'Unknown')})")
+                lines.append(f"  Mark-of-Web: ZoneId={s(motw.get('zone_id', '?'))} ({s(motw.get('zone_label', 'Unknown'))})")
                 if motw.get("host_url"):
-                    lines.append(f"  Host URL:    {motw['host_url']}")
+                    lines.append(f"  Host URL:    {s(motw['host_url'])}")
                 if motw.get("referrer_url"):
-                    lines.append(f"  Referrer:    {motw['referrer_url']}")
+                    lines.append(f"  Referrer:    {s(motw['referrer_url'])}")
             other_ads = [
                 (n, sz) for (n, sz) in ads_streams
                 if n.lower() not in (":zone.identifier:$data", ":zone.identifier")
@@ -6287,29 +6307,29 @@ class FileChecker:
             if other_ads:
                 lines.append(f"  [!] Alternate Data Streams ({len(other_ads)} unexpected):")
                 for sname, ssz in other_ads:
-                    lines.append(f"      - {sname} ({cls._format_size(ssz)})")
+                    lines.append(f"      - {s(sname)} ({cls._format_size(ssz)})")
             elif ads_streams and not motw:
                 for sname, ssz in ads_streams:
-                    lines.append(f"  Stream:      {sname} ({cls._format_size(ssz)})")
+                    lines.append(f"  Stream:      {s(sname)} ({cls._format_size(ssz)})")
             lines.append("")
 
         sig = data.get("signature") or {}
         lines.append("Digital Signature (WinVerifyTrust):")
-        status_line = sig.get("status", "Unknown")
+        status_line = s(sig.get("status", "Unknown"))
         if sig.get("status_detail"):
-            status_line += f" — {sig['status_detail']}"
+            status_line += f" — {s(sig['status_detail'])}"
         lines.append(f"  Status:      {status_line}")
-        lines.append(f"  Method:      {sig.get('method') or 'None'}")
+        lines.append(f"  Method:      {s(sig.get('method') or 'None')}")
         if sig.get("signer"):
-            lines.append(f"  Signer:      {sig['signer']}")
+            lines.append(f"  Signer:      {s(sig['signer'])}")
         if sig.get("issuer"):
-            lines.append(f"  Issuer:      {sig['issuer']}")
+            lines.append(f"  Issuer:      {s(sig['issuer'])}")
         if sig.get("thumbprint"):
-            lines.append(f"  Thumbprint:  {sig['thumbprint']}")
+            lines.append(f"  Thumbprint:  {s(sig['thumbprint'])}")
         if sig.get("valid_from") or sig.get("valid_to"):
-            lines.append(f"  Validity:    {sig.get('valid_from', '?')} to {sig.get('valid_to', '?')}")
+            lines.append(f"  Validity:    {s(sig.get('valid_from', '?'))} to {s(sig.get('valid_to', '?'))}")
         if sig.get("timestamp"):
-            lines.append(f"  Timestamp:   {sig['timestamp']}")
+            lines.append(f"  Timestamp:   {s(sig['timestamp'])}")
         lines.append("")
 
         lines.append("Entropy & Static Indicators:")
@@ -6346,26 +6366,26 @@ class FileChecker:
             if vinfo:
                 meta_parts = []
                 if vinfo.get("CompanyName"):
-                    meta_parts.append(f"Company: {vinfo['CompanyName']}")
+                    meta_parts.append(f"Company: {s(vinfo['CompanyName'])}")
                 if vinfo.get("ProductName"):
-                    meta_parts.append(f"Product: {vinfo['ProductName']}")
+                    meta_parts.append(f"Product: {s(vinfo['ProductName'])}")
                 if vinfo.get("FileVersion"):
-                    meta_parts.append(f"Version: {vinfo['FileVersion']}")
+                    meta_parts.append(f"Version: {s(vinfo['FileVersion'])}")
                 if meta_parts:
                     lines.append(f"  Version Info:    {' | '.join(meta_parts)}")
                 if vinfo.get("FileDescription"):
-                    lines.append(f"  Description:     {vinfo['FileDescription']}")
+                    lines.append(f"  Description:     {s(vinfo['FileDescription'])}")
                 if vinfo.get("OriginalFilename"):
-                    lines.append(f"  Original Name:   {vinfo['OriginalFilename']}")
+                    lines.append(f"  Original Name:   {s(vinfo['OriginalFilename'])}")
                 if vinfo.get("masquerade_alert"):
-                    lines.append(f"  [!] {vinfo['masquerade_alert']}")
+                    lines.append(f"  [!] {s(vinfo['masquerade_alert'])}")
                 elif vinfo.get("rename_note"):
-                    lines.append(f"  Note:            {vinfo['rename_note']}")
+                    lines.append(f"  Note:            {s(vinfo['rename_note'])}")
 
             if pe.get("packer_hits"):
-                lines.append(f"  [!] Packer-like section name(s): {', '.join(pe['packer_hits'])}")
+                lines.append(f"  [!] Packer-like section name(s): {', '.join(s(x) for x in pe['packer_hits'])}")
             if pe.get("rwx_sections"):
-                lines.append(f"  [!] Read+Write+Execute (RWX) section(s): {', '.join(pe['rwx_sections'])}")
+                lines.append(f"  [!] Read+Write+Execute (RWX) section(s): {', '.join(s(x) for x in pe['rwx_sections'])}")
 
             sections = pe.get("sections") or []
             if sections:
@@ -6374,18 +6394,19 @@ class FileChecker:
                 lines.append("  " + "-" * 72)
                 lines.append(f"  {'Section':<12} {'Raw Size':>12} {'Virtual Size':>14} {'Entropy':>10} {'Flags':>8}  Notes")
                 lines.append("  " + "-" * 72)
-                for s in sections:
+                for sec_row in sections:
+                    sec_name = s(sec_row["name"])
                     notes = []
-                    if s["name"].lower() in cls._PACKER_SECTION_NAMES:
+                    if sec_name.lower() in cls._PACKER_SECTION_NAMES:
                         notes.append("Packer")
-                    if s["flags"] == "RWX":
+                    if sec_row["flags"] == "RWX":
                         notes.append("RWX")
-                    if s["entropy"] >= 7.2:
+                    if sec_row["entropy"] >= 7.2:
                         notes.append("High entropy")
                     note_str = ", ".join(notes)
                     lines.append(
-                        f"  {s['name'][:11]:<12} {s['raw_size']:>12,} {s['virt_size']:>14,} "
-                        f"{s['entropy']:>10.4f} {s['flags']:>8}  {note_str}"
+                        f"  {sec_name[:11]:<12} {sec_row['raw_size']:>12,} {sec_row['virt_size']:>14,} "
+                        f"{sec_row['entropy']:>10.4f} {sec_row['flags']:>8}  {note_str}"
                     )
 
         return lines
@@ -6677,43 +6698,128 @@ class NetStatus:
     def __init__(self):
         self.internet_status = None
 
+    @staticmethod
+    def fetch_worker_net_info(timeout=3):
+        """
+        Query the Secuditor Cloudflare Worker (/net-info) for caller Public IP, ISP, ASN, and Region
+        in a single zero-third-party request. Returns dict on valid response, or None to trigger fallback.
+        """
+        try:
+            with secuditor_loader._new_hybrid_session() as sess:
+                sess.headers.update({"User-Agent": secuditor_loader.get_client_user_agent()})
+                resp = sess.get(NET_INFO_URL, timeout=timeout)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            if not isinstance(data, dict):
+                return None
+            ip_raw = str(data.get("ip") or "").strip()
+            if not ip_raw:
+                return None
+            ipaddress.ip_address(ip_raw)
+            return {
+                "ip": ip_raw,
+                "isp": str(data.get("isp") or "").strip(),
+                "asn": data.get("asn"),
+                "region": str(data.get("region") or "").strip(),
+                "country": str(data.get("country") or "").strip(),
+            }
+        except Exception:
+            return None
+
+    @classmethod
+    def get_public_ip(cls, timeout=5):
+        """
+        Discover external/public IP using the Secuditor Worker (/net-info) first,
+        silently falling back to api.ipify.org via hybrid SSL if unavailable.
+        """
+        worker_info = cls.fetch_worker_net_info(timeout=min(timeout, 4))
+        if worker_info and worker_info.get("ip"):
+            return worker_info["ip"]
+        try:
+            with secuditor_loader._new_hybrid_session() as sess:
+                resp = sess.get("https://api.ipify.org", timeout=timeout)
+            if resp.status_code == 200:
+                candidate = resp.text.strip()
+                ipaddress.ip_address(candidate)
+                return candidate
+        except Exception:
+            pass
+        return "Unavailable"
+
     # --- Check Internet Connection ---
     def check_internet_connection(self, timeout=2):
         """
-        Check if the system has an active internet connection.
+        Check if the system has an active internet connection and retrieve external IP.
+        Prefers Secuditor's Cloudflare Worker (/net-info) for a single-request IP + ISP + Region probe,
+        falling back transparently to google.com + api.ipify.org if the worker is unreachable/blocked.
         """
         result = {
             "Connected": False,
-            "Test Host": "https://www.google.com",
+            "Test Host": NET_INFO_URL,
             "External IP": "Unavailable",
-            "Error": None
+            "Error": None,
         }
 
+        # --- Primary: Secuditor Cloudflare Worker (/net-info) ---
+        worker_info = self.fetch_worker_net_info(timeout=max(timeout, 3))
+        if worker_info:
+            result["Connected"] = True
+            result["External IP"] = worker_info["ip"]
+            result["_worker_info"] = worker_info
+            return result
+
+        # --- Fallback: Google HEAD + api.ipify.org ---
+        result["Test Host"] = "https://www.google.com"
         try:
-            # --- Fast check using HEAD request ---
-            response = requests.head(result["Test Host"], timeout=timeout)
-            if response.status_code < 400:
-                result["Connected"] = True
+            with secuditor_loader._new_hybrid_session() as sess:
+                # --- Fast check using HEAD request ---
+                response = sess.head(result["Test Host"], timeout=timeout)
+                if response.status_code < 400:
+                    result["Connected"] = True
+
+                # --- Attempt to get external IP if connected ---
+                if result["Connected"]:
+                    try:
+                        ip_resp = sess.get("https://api.ipify.org", timeout=timeout)
+                        if ip_resp.status_code == 200:
+                            candidate = ip_resp.text.strip()
+                            ipaddress.ip_address(candidate)
+                            result["External IP"] = candidate
+                    except Exception as e:
+                        result["External IP"] = "Unavailable"
+                        result["Error"] = f"External IP check failed: {e}"
         except Exception as e:
             result["Error"] = f"No internet connectivity: {e}"
             result["Connected"] = False
 
-        # --- Attempt to get external IP if connected ---
-        if result["Connected"]:
-            try:
-                response = requests.get("https://api.ipify.org", timeout=timeout)
-                if response.status_code == 200:
-                    result["External IP"] = response.text.strip()
-            except Exception as e:
-                result["External IP"] = "Unavailable"
-                result["Error"] = f"External IP check failed: {e}"
-
         return result
 
-    def check_and_store_internet(self):
-        status = self.check_internet_connection()
-        self.internet_status = status["Connected"]
-        print(f"Internet connected: {self.internet_status}")
+    @staticmethod
+    def get_local_ip():
+        """Return primary outbound local IPv4 address without sending network traffic."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("1.1.1.1", 80))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith(("127.", "169.254.")):
+                    return ip
+        except OSError:
+            pass
+        try:
+            stats = psutil.net_if_stats()
+            for name, addrs in psutil.net_if_addrs().items():
+                st = stats.get(name)
+                if st is not None and not st.isup:
+                    continue
+                for addr in addrs:
+                    if addr.family == socket.AF_INET:
+                        ip = (addr.address or "").strip()
+                        if ip and not ip.startswith(("127.", "169.254.")) and ip != "0.0.0.0":
+                            return ip
+        except Exception:
+            pass
+        return "Unavailable"
 
     # --- Get DNS Server (locale-independent IPv4 + IPv6 via iphlpapi!GetAdaptersAddresses) ---
     def get_dns_servers(self):
@@ -6860,8 +6966,9 @@ class NetStatus:
             if ipaddress.ip_address(ip).is_private:
                 return "Private IP", "Local Network"
 
-            # Public IP: query ipinfo.io
-            response = requests.get(f"https://ipinfo.io/{ip}/json", timeout=5)
+            # Public IP: query ipinfo.io (via hybrid OS + certifi trust store)
+            with secuditor_loader._new_hybrid_session() as sess:
+                response = sess.get(f"https://ipinfo.io/{ip}/json", timeout=5)
             data = response.json()
             isp_full = data.get("org", "Unknown ISP")
             region_full = ", ".join(filter(None, [data.get("region"), data.get("country")])) or "Unknown Region"
@@ -6885,12 +6992,15 @@ class NetStatus:
         - Removing common suffixes like Inc, LLC, Ltd, Co
         - Truncating to 20 characters
         """
-        if not isp or isp == "Unknown ISP":
+        if not isp or not isinstance(isp, str):
+            return "Unknown ISP"
+        cleaned = isp.strip()
+        if not cleaned or cleaned == "Unknown ISP":
             return "Unknown ISP"
 
         # Remove ASN prefix like 'AS15169 '
-        parts = isp.split()
-        if parts[0].upper().startswith("AS") and parts[0][2:].isdigit():
+        parts = cleaned.split()
+        if parts and parts[0].upper().startswith("AS") and parts[0][2:].isdigit():
             parts = parts[1:]  # remove ASN
 
         # Join parts and remove common suffixes
@@ -6899,6 +7009,8 @@ class NetStatus:
         name = re.sub(r'\b(Inc|LLC|Ltd|Co|Corporation|Limited)\b\.?', '', name, flags=re.IGNORECASE)
         # Remove extra spaces
         name = " ".join(name.split())
+        if not name:
+            return "Unknown ISP"
 
         # Truncate if too long
         if len(name) > 40:
@@ -6954,20 +7066,31 @@ class NetStatus:
         except Exception:
             return "Unknown"
 
-    # --- Show network status popup ---
+    # --- Show network status popup (Option A: Structured Telemetry Card) ---
     def show_network_status(self, parent):
         print("NAT Status function started")
         p = _get_palette()
+        is_dark = get_theme_mode() == "dark"
+
+        col_ok = "#22C55E" if is_dark else "#16A34A"
+        col_ok_bg = "#143022" if is_dark else "#DCFCE7"
+        col_vpn = "#38BDF8" if is_dark else "#0369A1"
+        col_vpn_bg = "#13293D" if is_dark else "#E0F2FE"
+        col_err = "#F87171" if is_dark else "#DC2626"
+        col_err_bg = "#351A1F" if is_dark else "#FEE2E2"
+        col_wait_bg = p["bg_control"]
+
         show_net = tk.Toplevel(parent, bg=p["bg_chrome"])
         show_net.withdraw()
         _configure_dark_ttk_styles(show_net)
-
         set_window_icon(show_net)
 
         show_net.title("NAT Status")
         show_net.resizable(False, False)
 
-        def _center_window(win_w, win_h):
+        win_w = 456
+
+        def _center_window(w, h):
             parent.update_idletasks()
             sw = show_net.winfo_screenwidth()
             sh = show_net.winfo_screenheight()
@@ -6980,229 +7103,294 @@ class NetStatus:
             main_w = parent.winfo_width()
             main_h = parent.winfo_height()
             if is_iconic or main_x <= -10000 or main_y <= -10000:
-                pos_x = max(0, (sw - win_w) // 2)
-                pos_y = max(0, (sh - win_h) // 2)
+                pos_x = max(0, (sw - w) // 2)
+                pos_y = max(0, (sh - h) // 2)
             else:
-                pos_x = max(0, min(main_x + (main_w - win_w) // 2, max(0, sw - win_w)))
-                pos_y = max(0, min(main_y + (main_h - win_h) // 2, max(0, sh - win_h)))
-            show_net.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+                pos_x = max(0, min(main_x + (main_w - w) // 2, max(0, sw - w)))
+                pos_y = max(0, min(main_y + (main_h - h) // 2, max(0, sh - h)))
+            show_net.geometry(f"{w}x{h}+{pos_x}+{pos_y}")
 
-        _center_window(420, 150)
+        # --- Outer container ---
+        body = tk.Frame(show_net, bg=p["bg_chrome"])
+        body.pack(fill="both", expand=True, padx=16, pady=14)
 
-        loading_label = tk.Label(
-            show_net,
-            text="🌐 Checking network status...",
-            bg=p["bg_chrome"],
-            fg=p["fg_primary"],
-            font=("Segoe UI", 10)
+        # --- Card 1: Hero Connection Status + Public IP + Copy Icon ---
+        hero_card = tk.Frame(
+            body,
+            bg=p["bg_surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            bd=0,
         )
-        loading_label.pack(pady=35)
+        hero_card.pack(fill="x", pady=(0, 10))
 
-        def _render_result(net_status, dns, isp, region, conn_type):
+        hero_inner = tk.Frame(hero_card, bg=p["bg_surface"])
+        hero_inner.pack(fill="x", padx=14, pady=11)
+
+        # Top row: Online/Offline dot + Route badge pill
+        top_row = tk.Frame(hero_inner, bg=p["bg_surface"])
+        top_row.pack(fill="x")
+
+        status_lbl = tk.Label(
+            top_row,
+            text="● Checking...",
+            bg=p["bg_surface"],
+            fg=p["fg_muted"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        status_lbl.pack(side="left")
+
+        route_badge = tk.Label(
+            top_row,
+            text="Probing Network",
+            bg=col_wait_bg,
+            fg=p["fg_muted"],
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=2,
+        )
+        route_badge.pack(side="right")
+
+        # Bottom row: Public IP label + value + borderless vector Copy icon
+        ip_block = tk.Frame(hero_inner, bg=p["bg_surface"])
+        ip_block.pack(fill="x", pady=(10, 0))
+
+        ip_left = tk.Frame(ip_block, bg=p["bg_surface"])
+        ip_left.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            ip_left,
+            text="PUBLIC IP ADDRESS",
+            bg=p["bg_surface"],
+            fg=p["fg_muted"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+
+        pub_ip_lbl = tk.Label(
+            ip_left,
+            text="Checking...",
+            bg=p["bg_surface"],
+            fg=p["fg_primary"],
+            font=("Consolas", 14, "bold"),
+            anchor="w",
+        )
+        pub_ip_lbl.pack(fill="x", pady=(1, 0))
+
+        # Native 22x22 borderless vector Copy-IP button (hidden when IP unavailable)
+        copy_btn = tk.Canvas(
+            ip_block,
+            width=24,
+            height=24,
+            bg=p["bg_surface"],
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+            takefocus=True,
+        )
+        copy_state = {"copied": False, "hover": False, "focus": False, "ip": ""}
+
+        def _draw_copy_icon():
+            if not copy_btn.winfo_exists():
+                return
+            copy_btn.delete("all")
+            copy_btn.configure(bg=p["bg_hover"] if copy_state["hover"] else p["bg_surface"])
+            if copy_state["focus"]:
+                copy_btn.create_rectangle(1, 1, 22, 22, outline=p["fg_accent"], width=1)
+            if copy_state["copied"]:
+                copy_btn.create_line(
+                    6, 12, 10, 16, 18, 8,
+                    fill=col_ok, width=2.0,
+                    capstyle="round", joinstyle="round",
+                )
+            else:
+                col = p["fg_primary"] if (copy_state["hover"] or copy_state["focus"]) else p["fg_muted"]
+                # Front rounded rectangle (upper-right)
+                copy_btn.create_line(
+                    10, 5, 17, 5, 18, 6, 18, 15, 17, 16, 10, 16, 9, 15, 9, 6, 10, 5,
+                    fill=col, width=1.8,
+                    capstyle="round", joinstyle="round",
+                )
+                # Back L-shaped sheet (lower-left)
+                copy_btn.create_line(
+                    6, 8, 6, 18, 7, 19, 15, 19,
+                    fill=col, width=1.8,
+                    capstyle="round", joinstyle="round",
+                )
+
+        net_state = {"closed": False, "run_id": 0, "poll_job": None, "copy_reset_job": None}
+
+        def _reset_copy_icon():
+            copy_state["copied"] = False
+            net_state["copy_reset_job"] = None
+            try:
+                _draw_copy_icon()
+            except tk.TclError:
+                pass
+
+        def _copy_ip(_e=None):
+            val = copy_state.get("ip", "")
+            if not val:
+                return
+            try:
+                clip_owner = parent if (parent is not None and parent.winfo_exists()) else show_net
+                clip_owner.clipboard_clear()
+                clip_owner.clipboard_append(val)
+                clip_owner.update_idletasks()
+            except tk.TclError:
+                return
+            prev_job = net_state.get("copy_reset_job")
+            if prev_job is not None:
+                try:
+                    show_net.after_cancel(prev_job)
+                except (tk.TclError, RuntimeError):
+                    pass
+            copy_state["copied"] = True
+            try:
+                _draw_copy_icon()
+                net_state["copy_reset_job"] = show_net.after(1500, _reset_copy_icon)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        copy_btn.bind("<Enter>", lambda _e: (copy_state.__setitem__("hover", True), _draw_copy_icon()))
+        copy_btn.bind("<Leave>", lambda _e: (copy_state.__setitem__("hover", False), _draw_copy_icon()))
+        copy_btn.bind("<FocusIn>", lambda _e: (copy_state.__setitem__("focus", True), _draw_copy_icon()))
+        copy_btn.bind("<FocusOut>", lambda _e: (copy_state.__setitem__("focus", False), _draw_copy_icon()))
+        copy_btn.bind("<Button-1>", _copy_ip)
+        copy_btn.bind("<Return>", _copy_ip)
+        copy_btn.bind("<space>", _copy_ip)
+
+        # --- Card 2: Aligned Key-Value Details Card ---
+        details_card = tk.Frame(
+            body,
+            bg=p["bg_surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            bd=0,
+        )
+        details_card.pack(fill="x", pady=(0, 12))
+
+        def _make_detail_row(parent_card, key_text, is_mono=False, add_sep=True):
+            row = tk.Frame(parent_card, bg=p["bg_surface"])
+            row.pack(fill="x", padx=14, pady=6)
+            tk.Label(
+                row,
+                text=key_text,
+                bg=p["bg_surface"],
+                fg=p["fg_muted"],
+                font=("Segoe UI", 9),
+                anchor="w",
+            ).pack(side="left", anchor="n")
+            val_lbl = tk.Label(
+                row,
+                text="—",
+                bg=p["bg_surface"],
+                fg=p["fg_primary"],
+                font=("Consolas", 9) if is_mono else ("Segoe UI", 9, "bold"),
+                anchor="e",
+                justify="right",
+                wraplength=280,
+            )
+            val_lbl.pack(side="right", fill="x", expand=True, padx=(10, 0))
+            if add_sep:
+                tk.Frame(parent_card, height=1, bg=p["border"]).pack(fill="x", padx=14)
+            return val_lbl
+
+        local_ip_lbl = _make_detail_row(details_card, "Local IP", is_mono=True, add_sep=True)
+        dns_lbl = _make_detail_row(details_card, "DNS Servers", is_mono=True, add_sep=True)
+        isp_lbl = _make_detail_row(details_card, "ISP", is_mono=False, add_sep=True)
+        region_lbl = _make_detail_row(details_card, "Region", is_mono=False, add_sep=False)
+
+        # --- Footer Row (Refresh + Close) ---
+        footer = tk.Frame(body, bg=p["bg_chrome"])
+        footer.pack(fill="x")
+
+        refresh_btn = tk.Button(
+            footer,
+            text="Refresh",
+            width=10,
+            state="disabled",
+            bg=p["dialog_btn_bg"],
+            fg=p["fg_primary"],
+            disabledforeground=p["fg_disabled"],
+            activebackground=p["dialog_btn_active_bg"],
+            activeforeground=p["fg_primary"],
+            relief=p["dialog_btn_relief"],
+            bd=p["dialog_btn_bd"],
+            font=("Segoe UI", 9),
+        )
+        close_btn = tk.Button(
+            footer,
+            text="Close",
+            width=10,
+            bg=p["dialog_btn_bg"],
+            fg=p["fg_primary"],
+            activebackground=p["dialog_btn_active_bg"],
+            activeforeground=p["fg_primary"],
+            relief=p["dialog_btn_relief"],
+            bd=p["dialog_btn_bd"],
+            font=("Segoe UI", 9),
+        )
+        close_btn.pack(side="right")
+        refresh_btn.pack(side="right", padx=(0, 6))
+
+        def _fit_and_center():
+            try:
+                show_net.update_idletasks()
+                target_h = max(304, show_net.winfo_reqheight() + 4)
+                _center_window(win_w, target_h)
+            except tk.TclError:
+                pass
+
+        def _render_result(net_status, local_ip, dns, isp, region, conn_type):
             try:
                 if not show_net.winfo_exists():
                     return
             except tk.TclError:
                 return
 
-            for child in show_net.winfo_children():
-                child.destroy()
+            local_ip_lbl.config(text=local_ip or "Unavailable")
+            dns_lbl.config(text=dns or "Unavailable")
 
             if net_status["Connected"]:
                 ip = net_status["External IP"]
                 print("NAT Status function completed")
+                status_lbl.config(text="● Online", fg=col_ok)
+                if conn_type == "VPN":
+                    route_badge.config(text="VPN Connected", bg=col_vpn_bg, fg=col_vpn)
+                else:
+                    route_badge.config(text="Direct Connection", bg=col_ok_bg, fg=col_ok)
 
-                tk.Label(
-                    show_net,
-                    text=f"🌐 Internet Connection: {conn_type}",
-                    bg=p["bg_chrome"],
-                    fg=p["fg_primary"],
-                    font=("Segoe UI", 10)
-                ).pack(pady=(18, 8))
-
-                tk.Frame(show_net, height=1, bg=p["border"]).pack(fill="x", padx=25)
-
-                ip_row = tk.Frame(show_net, bg=p["bg_chrome"])
-                ip_row.pack(pady=6)
-
-                tk.Label(
-                    ip_row,
-                    text=f"Public IP: {ip}",
-                    bg=p["bg_chrome"],
-                    fg=p["fg_primary"],
-                    font=("Segoe UI", 10)
-                ).pack(side="left")
+                pub_ip_lbl.config(text=ip, fg=p["fg_primary"])
+                isp_lbl.config(text=isp or "Unknown ISP")
+                region_lbl.config(text=region or "Unknown Region")
 
                 ip_clean = str(ip or "").strip()
                 if ip_clean and ip_clean.lower() not in ("unavailable", "unknown", "none", "n/a"):
-                    is_dark = get_theme_mode() == "dark"
-                    icon_fg = p["fg_muted"]
-                    icon_hover_fg = p["fg_primary"]
-                    check_fg = "#22C55E" if is_dark else "#16A34A"
-
-                    copy_btn = tk.Canvas(
-                        ip_row,
-                        width=22,
-                        height=22,
-                        bg=p["bg_chrome"],
-                        highlightthickness=0,
-                        bd=0,
-                        cursor="hand2",
-                        takefocus=True,
-                    )
-                    copy_state = {"copied": False, "hover": False, "focus": False}
-
-                    def _draw_copy_icon(cnv=copy_btn, st=copy_state):
-                        if not cnv.winfo_exists():
-                            return
-                        cnv.delete("all")
-                        cnv.configure(bg=p["bg_hover"] if st["hover"] else p["bg_chrome"])
-                        if st["focus"]:
-                            cnv.create_rectangle(1, 1, 20, 20, outline=p["fg_accent"], width=1)
-                        if st["copied"]:
-                            cnv.create_line(
-                                5, 11, 9, 15, 17, 7,
-                                fill=check_fg, width=2.0,
-                                capstyle="round", joinstyle="round",
-                            )
-                        else:
-                            col = icon_hover_fg if (st["hover"] or st["focus"]) else icon_fg
-                            # Front rounded rectangle (upper-right)
-                            cnv.create_line(
-                                9, 4, 16, 4, 17, 5, 17, 14, 16, 15, 9, 15, 8, 14, 8, 5, 9, 4,
-                                fill=col, width=1.8,
-                                capstyle="round", joinstyle="round",
-                            )
-                            # Back L-shaped sheet (lower-left)
-                            cnv.create_line(
-                                5, 7, 5, 17, 6, 18, 14, 18,
-                                fill=col, width=1.8,
-                                capstyle="round", joinstyle="round",
-                            )
-
-                    def _on_copy_enter(_e=None):
-                        copy_state["hover"] = True
-                        _draw_copy_icon()
-
-                    def _on_copy_leave(_e=None):
-                        copy_state["hover"] = False
-                        _draw_copy_icon()
-
-                    def _on_copy_focus_in(_e=None):
-                        copy_state["focus"] = True
-                        _draw_copy_icon()
-
-                    def _on_copy_focus_out(_e=None):
-                        copy_state["focus"] = False
-                        _draw_copy_icon()
-
-                    def _reset_copy_icon():
-                        copy_state["copied"] = False
-                        net_state["copy_reset_job"] = None
-                        try:
-                            _draw_copy_icon()
-                        except tk.TclError:
-                            pass
-
-                    def _copy_ip(_e=None, val=ip_clean):
-                        try:
-                            clip_owner = parent if (parent is not None and parent.winfo_exists()) else show_net
-                            clip_owner.clipboard_clear()
-                            clip_owner.clipboard_append(val)
-                            clip_owner.update_idletasks()
-                        except tk.TclError:
-                            return
-                        prev_job = net_state.get("copy_reset_job")
-                        if prev_job is not None:
-                            try:
-                                show_net.after_cancel(prev_job)
-                            except (tk.TclError, RuntimeError):
-                                pass
-                        copy_state["copied"] = True
-                        try:
-                            _draw_copy_icon()
-                            net_state["copy_reset_job"] = show_net.after(1500, _reset_copy_icon)
-                        except (tk.TclError, RuntimeError):
-                            pass
-
+                    copy_state["ip"] = ip_clean
+                    copy_state["copied"] = False
                     _draw_copy_icon()
-                    copy_btn.bind("<Enter>", _on_copy_enter)
-                    copy_btn.bind("<Leave>", _on_copy_leave)
-                    copy_btn.bind("<FocusIn>", _on_copy_focus_in)
-                    copy_btn.bind("<FocusOut>", _on_copy_focus_out)
-                    copy_btn.bind("<Button-1>", _copy_ip)
-                    copy_btn.bind("<Return>", _copy_ip)
-                    copy_btn.bind("<space>", _copy_ip)
-                    copy_btn.pack(side="left", padx=(6, 0))
-
-                tk.Frame(show_net, height=1, bg=p["border"]).pack(fill="x", padx=25)
-
-                tk.Label(
-                    show_net,
-                    text=f"DNS Servers: {dns}",
-                    bg=p["bg_chrome"],
-                    fg=p["fg_primary"],
-                    font=("Segoe UI", 10),
-                    wraplength=360
-                ).pack(pady=6)
-
-                tk.Frame(show_net, height=1, bg=p["border"]).pack(fill="x", padx=25)
-
-                tk.Label(
-                    show_net,
-                    text=f"ISP: {isp}",
-                    bg=p["bg_chrome"],
-                    fg=p["fg_primary"],
-                    font=("Segoe UI", 10)
-                ).pack(pady=6)
-
-                tk.Frame(show_net, height=1, bg=p["border"]).pack(fill="x", padx=25)
-
-                tk.Label(
-                    show_net,
-                    text=f"Region: {region}",
-                    bg=p["bg_chrome"],
-                    fg=p["fg_primary"],
-                    font=("Segoe UI", 10)
-                ).pack(pady=6)
-
+                    if not copy_btn.winfo_ismapped():
+                        copy_btn.pack(side="right", padx=(8, 0), anchor="s", pady=(0, 2))
+                else:
+                    copy_state["ip"] = ""
+                    copy_btn.pack_forget()
             else:
                 print("NAT Status function failed. No internet connection")
+                status_lbl.config(text="● Offline", fg=col_err)
+                route_badge.config(text="No Internet", bg=col_err_bg, fg=col_err)
+                pub_ip_lbl.config(text="Unavailable", fg=col_err)
+                isp_lbl.config(text="Unavailable")
+                region_lbl.config(text="Unavailable")
+                copy_state["ip"] = ""
+                copy_btn.pack_forget()
 
-                tk.Label(
-                    show_net,
-                    text="⚠️ No internet connection detected.\n"
-                         "Some checks may not work.",
-                    bg=p["bg_chrome"],
-                    fg=p["fg_primary"],
-                    font=("Segoe UI", 10),
-                    justify="center",
-                    wraplength=380
-                ).pack(pady=(24, 16), padx=12)
-
-            # --- OK button ---
-            tk.Button(
-                show_net,
-                text="OK",
-                width=10,
-                bg=p["dialog_btn_bg"],
-                fg=p["fg_primary"],
-                activebackground=p["dialog_btn_active_bg"],
-                activeforeground=p["fg_primary"],
-                relief=p["dialog_btn_relief"],
-                bd=p["dialog_btn_bd"],
-                command=show_net.destroy
-            ).pack(pady=(8, 12))
-
-            show_net.update_idletasks()
-            min_h = 270 if net_status["Connected"] else 180
-            target_h = max(min_h, show_net.winfo_reqheight() + 12)
-            _center_window(420, target_h)
+            refresh_btn.config(state="normal")
+            _fit_and_center()
 
         result_queue: "queue.Queue" = queue.Queue()
-        net_state = {"closed": False, "poll_job": None, "copy_reset_job": None}
 
-        def on_close():
+        def on_close(_e=None):
             if net_state["closed"]:
                 return
             net_state["closed"] = True
@@ -7219,10 +7407,10 @@ class NetStatus:
             except (tk.TclError, RuntimeError):
                 pass
 
+        close_btn.configure(command=on_close)
         show_net.protocol("WM_DELETE_WINDOW", on_close)
+        show_net.bind("<Escape>", on_close)
         show_net.bind("<Destroy>", lambda e: on_close() if e.widget is show_net else None, add="+")
-        _apply_dark_titlebar(show_net)
-        attach_native_modal(parent, show_net)
 
         def _poll_result():
             if net_state["closed"]:
@@ -7232,8 +7420,11 @@ class NetStatus:
                     net_state["closed"] = True
                     return
                 try:
-                    payload = result_queue.get_nowait()
+                    rid, payload = result_queue.get_nowait()
                 except queue.Empty:
+                    net_state["poll_job"] = show_net.after(40, _poll_result)
+                    return
+                if rid != net_state["run_id"]:
                     net_state["poll_job"] = show_net.after(40, _poll_result)
                     return
                 net_state["poll_job"] = None
@@ -7241,47 +7432,100 @@ class NetStatus:
             except (tk.TclError, RuntimeError):
                 net_state["closed"] = True
 
-        def _worker():
-            net_status = self.check_internet_connection()
-            dns = self.get_dns_servers()
-            isp = "Unknown ISP"
-            region = "Unknown Region"
-            conn_type = "Direct"
+        def _start_lookup():
+            if net_state["closed"]:
+                return
+            net_state["run_id"] += 1
+            cur_id = net_state["run_id"]
+            status_lbl.config(text="● Checking...", fg=p["fg_muted"])
+            route_badge.config(text="Probing Network", bg=col_wait_bg, fg=p["fg_muted"])
+            pub_ip_lbl.config(text="Checking...", fg=p["fg_muted"])
+            copy_state["ip"] = ""
+            copy_btn.pack_forget()
+            refresh_btn.config(state="disabled")
 
-            if net_status["Connected"]:
-                ip = net_status["External IP"]
-                isp, region = self.get_ip_info(ip)
-                vpn_status = self.get_vpn_connection()
-                conn_type = "VPN" if vpn_status == "Enabled (connected)" else "Direct"
+            def _worker(run_id):
+                local_ip = "Unavailable"
+                net_status = {"Connected": False, "External IP": "Unavailable", "Error": None}
+                dns = "Unavailable"
+                isp = "Unknown ISP"
+                region = "Unknown Region"
+                conn_type = "Direct"
+                try:
+                    local_ip = self.get_local_ip()
+                    net_status = self.check_internet_connection()
+                    dns = self.get_dns_servers()
 
-            result_queue.put((net_status, dns, isp, region, conn_type))
+                    if net_status.get("Connected"):
+                        ip = net_status.get("External IP", "Unavailable")
+                        w_info = net_status.get("_worker_info")
+                        if w_info and (w_info.get("isp") or w_info.get("region") or w_info.get("country")):
+                            raw_isp = w_info.get("isp") or "Unknown ISP"
+                            raw_reg = ", ".join(filter(None, [w_info.get("region"), w_info.get("country")])) or "Unknown Region"
+                            isp = self.shorten_isp(raw_isp)
+                            region = self.truncate_text(raw_reg, 40)
+                        else:
+                            isp, region = self.get_ip_info(ip)
+                        vpn_status = self.get_vpn_connection()
+                        conn_type = "VPN" if vpn_status == "Enabled (connected)" else "Direct"
+                except Exception as exc:
+                    net_status["Error"] = str(exc)
+                finally:
+                    result_queue.put((run_id, (net_status, local_ip, dns, isp, region, conn_type)))
 
-        net_state["poll_job"] = show_net.after(40, _poll_result)
-        threading.Thread(target=_worker, daemon=True).start()
+            if net_state["poll_job"] is not None:
+                try:
+                    show_net.after_cancel(net_state["poll_job"])
+                except tk.TclError:
+                    pass
+            net_state["poll_job"] = show_net.after(40, _poll_result)
+            threading.Thread(target=_worker, args=(cur_id,), daemon=True).start()
+
+        refresh_btn.configure(command=_start_lookup)
+
+        _fit_and_center()
+        attach_native_modal(parent, show_net)
+        _start_lookup()
 
 # ===== CLASS Speedtest =====
 class SpeedTest:
     def __init__(self, parent):
         self.parent = parent
 
-    # --- Main UI entry ---
-    def show_download_speed(self, repeats=REPEATS):
-        """Popup window that shows download speed with animated clock."""
+    @staticmethod
+    def _mbps_to_arc_fraction(mbps: float) -> float:
+        """Map Mbps onto [0.0, 1.0] using a smooth perceptual curve (0..1000+ Mbps)."""
+        if not mbps or mbps <= 0:
+            return 0.0
+        import math
+        # Log curve: 10 Mbps ~0.35, 50 Mbps ~0.57, 150 Mbps ~0.73, 500 Mbps ~0.90, 1000 Mbps ~1.0
+        val = math.log10(1.0 + mbps / 5.0) / math.log10(1.0 + 1000.0 / 5.0)
+        return max(0.03, min(1.0, val))
 
+    # --- Main UI entry ---
+    def show_download_speed(self):
+        """Option B Speed Test modal: Ping/Jitter + Dual native Canvas arc gauges for Download & Upload."""
         print("Speed Test function started")
         p = _get_palette()
+        is_dark = get_theme_mode() == "dark"
+
+        col_ping = "#38BDF8" if is_dark else "#0369A1"
+        col_down = "#22C55E" if is_dark else "#16A34A"
+        col_up = "#00C4BC" if is_dark else "#008C87"
+        col_track = "#263040" if is_dark else "#D8E0EA"
+        col_warn = "#FBBF24" if is_dark else "#B45309"
+        col_err = "#F87171" if is_dark else "#DC2626"
+
         show_speed = tk.Toplevel(self.parent, bg=p["bg_chrome"])
         show_speed.withdraw()
         _configure_dark_ttk_styles(show_speed)
-
         set_window_icon(show_speed)
 
         show_speed.title("Speed Test")
         show_speed.resizable(False, False)
-        
-        # --- center window (safe when parent is minimized / off-screen) ---
-        win_w, win_h = 400, 180
 
+        # --- Center window (safe when parent is minimized / off-screen) ---
+        win_w, win_h = 468, 306
         self.parent.update_idletasks()
         sw = show_speed.winfo_screenwidth()
         sh = show_speed.winfo_screenheight()
@@ -7300,269 +7544,668 @@ class SpeedTest:
         else:
             pos_x = max(0, min(main_x + (main_w - win_w) // 2, max(0, sw - win_w)))
             pos_y = max(0, min(main_y + (main_h - win_h) // 2, max(0, sh - win_h)))
-
         show_speed.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
 
-        # --- Measuring status ---
-        label = tk.Label(
-            show_speed,
-            text="🌐 Measuring Download Speed...",
+        # --- Outer padding container ---
+        body = tk.Frame(show_speed, bg=p["bg_chrome"])
+        body.pack(fill="both", expand=True, padx=16, pady=14)
+
+        # --- Top Telemetry Bar (Ping | Jitter | Timer) ---
+        top_card = tk.Frame(
+            body,
+            bg=p["bg_surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            bd=0,
+        )
+        top_card.pack(fill="x", pady=(0, 12))
+
+        top_inner = tk.Frame(top_card, bg=p["bg_surface"])
+        top_inner.pack(fill="x", padx=12, pady=8)
+
+        ping_grp = tk.Frame(top_inner, bg=p["bg_surface"])
+        ping_grp.pack(side="left")
+
+        tk.Label(
+            ping_grp, text="Ping:", bg=p["bg_surface"], fg=p["fg_muted"],
+            font=("Segoe UI", 9),
+        ).pack(side="left")
+        ping_val_lbl = tk.Label(
+            ping_grp, text="—", bg=p["bg_surface"], fg=col_ping,
+            font=("Consolas", 10, "bold"),
+        )
+        ping_val_lbl.pack(side="left", padx=(4, 10))
+
+        tk.Label(
+            ping_grp, text="|", bg=p["bg_surface"], fg=p["border"],
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 10))
+
+        tk.Label(
+            ping_grp, text="Jitter:", bg=p["bg_surface"], fg=p["fg_muted"],
+            font=("Segoe UI", 9),
+        ).pack(side="left")
+        jitter_val_lbl = tk.Label(
+            ping_grp, text="—", bg=p["bg_surface"], fg=p["fg_primary"],
+            font=("Consolas", 10, "bold"),
+        )
+        jitter_val_lbl.pack(side="left", padx=(4, 0))
+
+        timer_label = tk.Label(
+            top_inner, text="00:00", bg=p["bg_surface"], fg=p["fg_muted"],
+            font=("Consolas", 9),
+        )
+        timer_label.pack(side="right")
+
+        # --- Dual Semicircular Arc Gauge Row ---
+        gauges_row = tk.Frame(body, bg=p["bg_chrome"])
+        gauges_row.pack(fill="both", expand=True)
+        gauges_row.grid_columnconfigure(0, weight=1, uniform="gauge_col")
+        gauges_row.grid_columnconfigure(1, weight=1, uniform="gauge_col")
+
+        def _create_gauge_card(parent_frame, col_idx, title_text, accent_color):
+            card = tk.Frame(
+                parent_frame,
+                bg=p["bg_surface"],
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                bd=0,
+            )
+            pad_x = (0, 6) if col_idx == 0 else (6, 0)
+            card.grid(row=0, column=col_idx, sticky="nsew", padx=pad_x)
+
+            cnv = tk.Canvas(
+                card,
+                width=188,
+                height=112,
+                bg=p["bg_surface"],
+                highlightthickness=0,
+                bd=0,
+            )
+            cnv.pack(pady=(10, 2))
+
+            # Semicircular track (x0=20, y0=16, x1=168, y1=164 -> center=(94, 90), r=74)
+            bbox = (20, 16, 168, 164)
+            cnv.create_arc(
+                *bbox, start=0, extent=180, style="arc",
+                outline=col_track, width=11,
+            )
+            active_arc = cnv.create_arc(
+                *bbox, start=180, extent=0, style="arc",
+                outline=accent_color, width=11,
+            )
+            val_txt = cnv.create_text(
+                94, 78, text="0.0", fill=p["fg_primary"],
+                font=("Consolas", 17, "bold"),
+            )
+            unit_txt = cnv.create_text(
+                94, 99, text="Mbps", fill=p["fg_muted"],
+                font=("Segoe UI", 9),
+            )
+            lbl = tk.Label(
+                card,
+                text=title_text,
+                bg=p["bg_surface"],
+                fg=accent_color,
+                font=("Segoe UI", 10, "bold"),
+            )
+            lbl.pack(pady=(0, 10))
+            return {
+                "canvas": cnv,
+                "arc": active_arc,
+                "val": val_txt,
+                "unit": unit_txt,
+                "color": accent_color,
+            }
+
+        down_gauge = _create_gauge_card(gauges_row, 0, "↓ Download", col_down)
+        up_gauge = _create_gauge_card(gauges_row, 1, "↑ Upload", col_up)
+
+        def _update_gauge(g, mbps, text_override=None, unit_text="Mbps"):
+            try:
+                if not g["canvas"].winfo_exists():
+                    return
+                if text_override is not None:
+                    g["canvas"].itemconfigure(g["arc"], extent=0)
+                    g["canvas"].itemconfigure(g["val"], text=text_override, font=("Consolas", 13, "bold"))
+                    g["canvas"].itemconfigure(g["unit"], text=unit_text)
+                else:
+                    frac = self._mbps_to_arc_fraction(mbps)
+                    extent = -round(180.0 * frac, 1)
+                    g["canvas"].itemconfigure(g["arc"], extent=extent)
+                    g["canvas"].itemconfigure(g["val"], text=f"{mbps:.1f}", font=("Consolas", 17, "bold"))
+                    g["canvas"].itemconfigure(g["unit"], text=unit_text)
+            except tk.TclError:
+                pass
+
+        # --- Footer Row (Status + URL | Run Again + Cancel/Close) ---
+        footer = tk.Frame(body, bg=p["bg_chrome"])
+        footer.pack(fill="x", pady=(12, 0))
+
+        status_col = tk.Frame(footer, bg=p["bg_chrome"])
+        status_col.pack(side="left", fill="x", expand=True)
+
+        status_label = tk.Label(
+            status_col,
+            text="● Initializing...",
             bg=p["bg_chrome"],
             fg=p["fg_primary"],
-            font=("Segoe UI", 10)
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
         )
-        label.pack(pady=(25, 8))
+        status_label.pack(fill="x")
 
-        # --- Separator ---
-        tk.Frame(show_speed, height=1, bg=p["border"]).pack(fill="x", padx=25, pady=(0, 8))
-
-        # --- Test URL ---
         url_label = tk.Label(
-            show_speed,
-            text="https://test.secuditor.com",
+            status_col,
+            text=SPEEDTEST_BASE_URL,
             bg=p["bg_chrome"],
             fg=p["fg_muted"],
-            font=("Segoe UI", 10)
+            font=("Consolas", 8),
+            anchor="w",
         )
-        url_label.pack(pady=(0, 5))
+        url_label.pack(fill="x")
 
-        # --- Duration ---
-        timer_label = tk.Label(
-            show_speed,
-            text="Duration: 00:00",
-            bg=p["bg_chrome"],
+        btn_col = tk.Frame(footer, bg=p["bg_chrome"])
+        btn_col.pack(side="right")
+
+        run_again_btn = tk.Button(
+            btn_col,
+            text="Run Again",
+            width=10,
+            state="disabled",
+            bg=p["dialog_btn_bg"],
             fg=p["fg_primary"],
-            font=("Segoe UI", 10)
+            disabledforeground=p["fg_disabled"],
+            activebackground=p["dialog_btn_active_bg"],
+            activeforeground=p["fg_primary"],
+            relief=p["dialog_btn_relief"],
+            bd=p["dialog_btn_bd"],
+            font=("Segoe UI", 9),
         )
-        timer_label.pack(pady=(0, 5))
+        run_again_btn.pack(side="left", padx=(0, 6))
 
-        # --- timer ---
-        start_time = time.time()
-        show_speed._timer_job = None
+        close_btn = tk.Button(
+            btn_col,
+            text="Cancel",
+            width=9,
+            bg=p["dialog_btn_bg"],
+            fg=p["fg_primary"],
+            activebackground=p["dialog_btn_active_bg"],
+            activeforeground=p["fg_primary"],
+            relief=p["dialog_btn_relief"],
+            bd=p["dialog_btn_bd"],
+            font=("Segoe UI", 9),
+        )
+        close_btn.pack(side="left")
 
-        def update_timer():
-            if not show_speed.winfo_exists():
-                return
-
-            elapsed = int(time.time() - start_time)
-            minutes, seconds = divmod(elapsed, 60)
-
-            timer_label.config(
-                text=f"Duration: {minutes:02d}:{seconds:02d}"
-            )
-
-            show_speed._timer_job = show_speed.after(300, update_timer)
-
-        update_timer()
-
-        cancel_event = threading.Event()
+        # --- Shared run state & safe cancellation ---
+        state = {
+            "closed": False,
+            "run_id": 0,
+            "cancel_event": threading.Event(),
+            "start_time": time.monotonic(),
+            "timer_job": None,
+            "poll_job": None,
+        }
         resp_lock = threading.Lock()
         active_responses = []
+        active_sessions = []
+        event_queue: "queue.Queue" = queue.Queue()
 
-        def _close_active_responses():
+        def _close_active_io():
             with resp_lock:
-                responses = list(active_responses)
+                resps = list(active_responses)
                 active_responses.clear()
-            for r in responses:
+                sess = list(active_sessions)
+                active_sessions.clear()
+            for r in resps:
                 try:
                     r.close()
                 except Exception:
                     pass
+            for s in sess:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
-        show_speed._poll_job = None
-        speed_closed = [False]
-        result_queue: "queue.Queue" = queue.Queue()
+        def _stop_timer():
+            if state["timer_job"] is not None:
+                try:
+                    show_speed.after_cancel(state["timer_job"])
+                except tk.TclError:
+                    pass
+                state["timer_job"] = None
 
-        def on_close():
-            if speed_closed[0]:
+        def _update_timer():
+            if state["closed"] or state["cancel_event"].is_set():
                 return
-            speed_closed[0] = True
-            cancel_event.set()
-            _close_active_responses()
-            if show_speed._timer_job:
+            try:
+                if not show_speed.winfo_exists():
+                    return
+                elapsed = int(time.monotonic() - state["start_time"])
+                mins, secs = divmod(max(0, elapsed), 60)
+                timer_label.config(text=f"{mins:02d}:{secs:02d}")
+                state["timer_job"] = show_speed.after(250, _update_timer)
+            except tk.TclError:
+                pass
+
+        def on_close(_e=None):
+            if state["closed"]:
+                return
+            state["closed"] = True
+            state["cancel_event"].set()
+            _close_active_io()
+            _stop_timer()
+            if state["poll_job"] is not None:
                 try:
-                    show_speed.after_cancel(show_speed._timer_job)
-                except (tk.TclError, RuntimeError):
+                    show_speed.after_cancel(state["poll_job"])
+                except tk.TclError:
                     pass
-                show_speed._timer_job = None
-            if show_speed._poll_job:
-                try:
-                    show_speed.after_cancel(show_speed._poll_job)
-                except (tk.TclError, RuntimeError):
-                    pass
-                show_speed._poll_job = None
+                state["poll_job"] = None
             try:
                 if show_speed.winfo_exists():
                     show_speed.destroy()
-            except (tk.TclError, RuntimeError):
+            except tk.TclError:
                 pass
 
+        close_btn.configure(command=on_close)
         show_speed.protocol("WM_DELETE_WINDOW", on_close)
+        show_speed.bind("<Escape>", on_close)
         show_speed.bind("<Destroy>", lambda e: on_close() if e.widget is show_speed else None, add="+")
 
-        # --- download worker ---
-        def _download_thread(url, lock, counter, round_stop):
-            r = None
-            try:
-                r = requests.get(url, stream=True, timeout=15)
-                r.raise_for_status()
-                with resp_lock:
-                    if round_stop.is_set() or cancel_event.is_set():
-                        r.close()
-                        return
-                    active_responses.append(r)
+        # --- Hybrid session factory with canonical Secuditor-Lite/<version> UA ---
+        def _make_session():
+            sess = secuditor_loader._new_hybrid_session()
+            sess.headers.update({"User-Agent": secuditor_loader.get_client_user_agent()})
+            with resp_lock:
+                active_sessions.append(sess)
+            return sess
 
-                for chunk in r.iter_content(65536):
-                    if round_stop.is_set() or cancel_event.is_set():
-                        break
-                    if chunk:
-                        with lock:
-                            counter[0] += len(chunk)
+        # --- Phase 1: Ping & Jitter (/ping) ---
+        def _measure_ping(cancel_ev):
+            sess = None
+            rtts = []
+            try:
+                sess = _make_session()
+                # 1 warm-up + 4 measured probes over keep-alive TLS socket
+                for idx in range(5):
+                    if cancel_ev.is_set():
+                        return None, None, "cancelled"
+                    t0 = time.perf_counter()
+                    r = sess.get(SPEEDTEST_PING_URL, timeout=4)
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    status = r.status_code
+                    r.close()
+                    if status >= 400:
+                        return None, None, f"http_{status}"
+                    if idx > 0:
+                        rtts.append(dt_ms)
             except Exception:
-                pass
+                return None, None, "error"
             finally:
-                if r is not None:
-                    with resp_lock:
-                        if r in active_responses:
-                            active_responses.remove(r)
+                if sess is not None:
                     try:
-                        r.close()
+                        sess.close()
                     except Exception:
                         pass
 
-        # --- measurement engine ---
-        def _measure_download_speed(
-            url=TEST_FILE_URL,
-            threads=THREADS,
-            repeats=repeats,
-            max_time=3
-        ):
-            speeds = []
-
-            for _ in range(repeats):
-                if cancel_event.is_set():
-                    break
-
-                counter = [0]
-                lock = threading.Lock()
-                round_stop = threading.Event()
-                thread_list = []
-
-                start = time.time()
-
-                for _ in range(threads):
-                    t = threading.Thread(
-                        target=_download_thread,
-                        args=(url, lock, counter, round_stop),
-                        daemon=True,
-                    )
-                    t.start()
-                    thread_list.append(t)
-
-                for t in thread_list:
-                    elapsed = time.time() - start
-                    remaining = max_time - elapsed
-                    if remaining > 0 and not cancel_event.is_set():
-                        t.join(remaining)
-
-                elapsed_total = time.time() - start
-
-                round_stop.set()
-                _close_active_responses()
-
-                for t in thread_list:
-                    t.join(timeout=0.2)
-
-                if elapsed_total > 0 and counter[0] > 0 and not cancel_event.is_set():
-                    speeds.append(
-                        (counter[0] * 8) / (elapsed_total * 1_000_000)
-                    )
-
-            return round(sum(speeds) / len(speeds), 2) if speeds else None
-
-        # --- update UI safely ---
-        def update_result(avg_mbps):
-            if show_speed._timer_job:
-                try:
-                    show_speed.after_cancel(show_speed._timer_job)
-                except tk.TclError:
-                    pass
-                show_speed._timer_job = None
-
-            try:
-                if not show_speed.winfo_exists():
-                    return
-            except tk.TclError:
-                return
-
-            timer_label.pack_forget()
-
-            if avg_mbps is None:
-
-                label.config(
-                    text="⚠️ No internet connection detected."
-                )
-
-                url_label.config(
-                    text="Cannot measure Download Speed."
-                )
-
-                print("Speed test function failed. No internet connection")
-
+            if not rtts:
+                return None, None, "error"
+            avg_ms = round(sum(rtts) / len(rtts), 1)
+            if len(rtts) >= 2:
+                diffs = [abs(rtts[i] - rtts[i - 1]) for i in range(1, len(rtts))]
+                jitter_ms = round(sum(diffs) / len(diffs), 1)
             else:
+                jitter_ms = 0.0
+            return avg_ms, jitter_ms, "ok"
 
-                label.config(
-                    text=f"🌐 Average Download Speed: {avg_mbps} Mbps"
+        # --- Phase 2: Download (4 parallel streams on /speedtest, fallback to /speedtest.png) ---
+        def _measure_download(run_id, cancel_ev, duration_sec=4.0):
+            target_url = f"{SPEEDTEST_DATA_URL}?bytes=26214400"
+            # Quick endpoint availability check (fallback to /speedtest.png if /speedtest is WAF-blocked)
+            probe_sess = None
+            try:
+                probe_sess = _make_session()
+                pr = probe_sess.head(target_url, timeout=5)
+                if pr.status_code >= 400:
+                    target_url = TEST_FILE_URL
+                pr.close()
+            except Exception:
+                target_url = TEST_FILE_URL
+            finally:
+                if probe_sess is not None:
+                    try:
+                        probe_sess.close()
+                    except Exception:
+                        pass
+            if cancel_ev.is_set():
+                return None
+
+            counter = [0]
+            lock = threading.Lock()
+            stop_dl = threading.Event()
+
+            def _dl_worker():
+                sess = _make_session()
+                try:
+                    while not stop_dl.is_set() and not cancel_ev.is_set():
+                        r = None
+                        try:
+                            r = sess.get(target_url, stream=True, timeout=12)
+                            r.raise_for_status()
+                            with resp_lock:
+                                if stop_dl.is_set() or cancel_ev.is_set():
+                                    r.close()
+                                    return
+                                active_responses.append(r)
+                            for chunk in r.iter_content(65536):
+                                if stop_dl.is_set() or cancel_ev.is_set():
+                                    break
+                                if chunk:
+                                    with lock:
+                                        counter[0] += len(chunk)
+                        except Exception:
+                            break
+                        finally:
+                            if r is not None:
+                                with resp_lock:
+                                    if r in active_responses:
+                                        active_responses.remove(r)
+                                try:
+                                    r.close()
+                                except Exception:
+                                    pass
+                finally:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+
+            t0 = time.perf_counter()
+            workers = []
+            for _ in range(THREADS):
+                t = threading.Thread(target=_dl_worker, daemon=True)
+                t.start()
+                workers.append(t)
+
+            while not cancel_ev.is_set():
+                elapsed = time.perf_counter() - t0
+                if elapsed >= duration_sec:
+                    break
+                with lock:
+                    b_now = counter[0]
+                if elapsed >= 0.25 and b_now > 0:
+                    live_mbps = (b_now * 8.0) / (elapsed * 1_000_000.0)
+                    event_queue.put((run_id, "down_live", live_mbps))
+                time.sleep(0.12)
+
+            total_elapsed = max(time.perf_counter() - t0, 1e-6)
+            stop_dl.set()
+            _close_active_io()
+            for t in workers:
+                t.join(timeout=0.3)
+
+            with lock:
+                total_bytes = counter[0]
+            if cancel_ev.is_set() or total_bytes <= 0:
+                return None
+            return round((total_bytes * 8.0) / (total_elapsed * 1_000_000.0), 2)
+
+        # --- Phase 3: Upload (POST /speedtest with incompressible random chunks) ---
+        def _measure_upload(run_id, cancel_ev, duration_sec=4.0):
+            # Warm-up 256 KiB POST to verify endpoint & adapt chunk size to link speed
+            warmup_blob = os.urandom(256 * 1024)
+            warm_sess = None
+            warm_mbps = 0.0
+            try:
+                warm_sess = _make_session()
+                t_w = time.perf_counter()
+                r = warm_sess.post(
+                    SPEEDTEST_DATA_URL,
+                    data=warmup_blob,
+                    headers={"Content-Type": "application/octet-stream"},
+                    timeout=8,
                 )
+                dt_w = max(time.perf_counter() - t_w, 1e-6)
+                status = r.status_code
+                r.close()
+                if status >= 400:
+                    return None, f"http_{status}"
+                warm_mbps = (len(warmup_blob) * 8.0) / (dt_w * 1_000_000.0)
+            except Exception:
+                return None, "error"
+            finally:
+                if warm_sess is not None:
+                    try:
+                        warm_sess.close()
+                    except Exception:
+                        pass
 
-                url_label.config(
-                    text="https://test.secuditor.com"
-                )
+            if cancel_ev.is_set():
+                return None, "cancelled"
 
-                print("Speed test function completed")
+            # Scale per-POST chunk size so each POST completes quickly (0.3s-0.8s) without exceeding 25 MiB cap
+            if warm_mbps >= 80:
+                chunk_bytes = 4 * 1024 * 1024
+            elif warm_mbps >= 20:
+                chunk_bytes = 2 * 1024 * 1024
+            else:
+                chunk_bytes = 512 * 1024
+            # Build incompressible upload buffer from a 64 KiB random seed (fast, <1ms)
+            seed64 = os.urandom(65536)
+            upload_payload = seed64 * (chunk_bytes // 65536)
 
-            tk.Button(
-                show_speed,
-                text="OK",
-                width=10,
-                bg=p["dialog_btn_bg"],
-                fg=p["fg_primary"],
-                activebackground=p["dialog_btn_active_bg"],
-                activeforeground=p["fg_primary"],
-                relief=p["dialog_btn_relief"],
-                bd=p["dialog_btn_bd"],
-                command=on_close
-            ).pack(pady=(10, 20))
+            counter = [0]
+            last_confirm_ts = [0.0]
+            lock = threading.Lock()
+            stop_ul = threading.Event()
+            ul_threads = 3
 
-        # --- main-thread poller & background thread ---
-        def _poll_speed_result():
-            if speed_closed[0] or cancel_event.is_set():
+            def _ul_worker():
+                sess = None
+                try:
+                    sess = _make_session()
+                    while not stop_ul.is_set() and not cancel_ev.is_set():
+                        try:
+                            r = sess.post(
+                                SPEEDTEST_DATA_URL,
+                                data=upload_payload,
+                                headers={"Content-Type": "application/octet-stream"},
+                                timeout=10,
+                            )
+                            if r.status_code == 200:
+                                confirmed = len(upload_payload)
+                                try:
+                                    j = r.json()
+                                    if isinstance(j, dict) and isinstance(j.get("received_bytes"), int):
+                                        confirmed = j["received_bytes"]
+                                except Exception:
+                                    pass
+                                now_ts = time.perf_counter()
+                                with lock:
+                                    counter[0] += confirmed
+                                    last_confirm_ts[0] = now_ts
+                                r.close()
+                            else:
+                                r.close()
+                                break
+                        except Exception:
+                            break
+                except Exception:
+                    pass
+                finally:
+                    if sess is not None:
+                        try:
+                            sess.close()
+                        except Exception:
+                            pass
+
+            t0 = time.perf_counter()
+            workers = []
+            for _ in range(ul_threads):
+                t = threading.Thread(target=_ul_worker, daemon=True)
+                t.start()
+                workers.append(t)
+
+            while not cancel_ev.is_set():
+                elapsed = time.perf_counter() - t0
+                if elapsed >= duration_sec:
+                    break
+                with lock:
+                    b_now = counter[0]
+                if elapsed >= 0.25 and b_now > 0:
+                    live_mbps = (b_now * 8.0) / (elapsed * 1_000_000.0)
+                    event_queue.put((run_id, "up_live", live_mbps))
+                time.sleep(0.15)
+
+            stop_ul.set()
+            # Shared 1.2s grace deadline across all upload workers so stalled POSTs don't distort elapsed time
+            join_deadline = time.monotonic() + 1.2
+            for t in workers:
+                rem = join_deadline - time.monotonic()
+                if rem > 0:
+                    t.join(timeout=rem)
+            _close_active_io()
+
+            with lock:
+                total_bytes = counter[0]
+                end_ts = last_confirm_ts[0]
+            total_elapsed = max((end_ts - t0) if end_ts > t0 else duration_sec, 1e-6)
+
+            if cancel_ev.is_set():
+                return None, "cancelled"
+            if total_bytes <= 0:
+                return (round(warm_mbps, 2), "ok") if warm_mbps > 0 else (None, "error")
+            return round((total_bytes * 8.0) / (total_elapsed * 1_000_000.0), 2), "ok"
+
+        # --- Full 3-phase runner ---
+        def _worker_main(run_id, cancel_ev):
+            down_mbps = None
+            ping_ms = None
+            try:
+                # 1. Ping
+                event_queue.put((run_id, "phase", "● Measuring Ping & Jitter..."))
+                ping_ms, jitter_ms, ping_st = _measure_ping(cancel_ev)
+                if cancel_ev.is_set():
+                    return
+                event_queue.put((run_id, "ping_done", (ping_ms, jitter_ms, ping_st)))
+
+                # 2. Download
+                event_queue.put((run_id, "phase", "● Measuring Download Speed..."))
+                down_mbps = _measure_download(run_id, cancel_ev, duration_sec=4.0)
+                if cancel_ev.is_set():
+                    return
+                event_queue.put((run_id, "down_done", down_mbps))
+
+                # 3. Upload (skip if download failed completely due to offline)
+                if down_mbps is None and ping_ms is None:
+                    event_queue.put((run_id, "done", {"down": None, "up": None, "up_st": "offline", "ping": None}))
+                    return
+
+                event_queue.put((run_id, "phase", "● Measuring Upload Speed..."))
+                up_mbps, up_st = _measure_upload(run_id, cancel_ev, duration_sec=4.0)
+                if cancel_ev.is_set():
+                    return
+                event_queue.put((run_id, "done", {"down": down_mbps, "up": up_mbps, "up_st": up_st, "ping": ping_ms}))
+            except Exception:
+                if not cancel_ev.is_set():
+                    event_queue.put((run_id, "done", {"down": down_mbps, "up": None, "up_st": "error", "ping": ping_ms}))
+
+        def _start_run():
+            if state["closed"]:
+                return
+            state["cancel_event"].set()
+            _close_active_io()
+            state["run_id"] += 1
+            cur_id = state["run_id"]
+            ev = threading.Event()
+            state["cancel_event"] = ev
+            state["start_time"] = time.monotonic()
+
+            # Reset UI
+            ping_val_lbl.config(text="…", fg=col_ping)
+            jitter_val_lbl.config(text="…", fg=p["fg_primary"])
+            timer_label.config(text="00:00")
+            _update_gauge(down_gauge, 0.0)
+            _update_gauge(up_gauge, 0.0)
+            status_label.config(text="● Starting Speed Test...", fg=p["fg_primary"])
+            run_again_btn.config(state="disabled")
+            close_btn.config(text="Cancel")
+
+            _stop_timer()
+            _update_timer()
+            threading.Thread(target=_worker_main, args=(cur_id, ev), daemon=True).start()
+
+        run_again_btn.configure(command=_start_run)
+
+        # --- Main-thread queue poller ---
+        def _poll_events():
+            if state["closed"]:
                 return
             try:
                 if not show_speed.winfo_exists():
-                    speed_closed[0] = True
+                    state["closed"] = True
                     return
-                try:
-                    avg = result_queue.get_nowait()
-                except queue.Empty:
-                    show_speed._poll_job = show_speed.after(40, _poll_speed_result)
-                    return
-                show_speed._poll_job = None
-                update_result(avg)
+                while True:
+                    try:
+                        rid, kind, payload = event_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if rid != state["run_id"]:
+                        continue
+                    if kind == "phase":
+                        status_label.config(text=payload, fg=p["fg_primary"])
+                    elif kind == "ping_done":
+                        ping_ms, jitter_ms, _ = payload
+                        if ping_ms is not None:
+                            ping_val_lbl.config(text=f"{ping_ms:.0f} ms", fg=col_ping)
+                            jitter_val_lbl.config(text=f"{jitter_ms:.0f} ms")
+                        else:
+                            ping_val_lbl.config(text="N/A", fg=p["fg_muted"])
+                            jitter_val_lbl.config(text="N/A")
+                    elif kind == "down_live":
+                        _update_gauge(down_gauge, payload)
+                    elif kind == "down_done":
+                        if payload is not None:
+                            _update_gauge(down_gauge, payload)
+                        else:
+                            _update_gauge(down_gauge, 0.0, text_override="N/A", unit_text="Failed")
+                    elif kind == "up_live":
+                        _update_gauge(up_gauge, payload)
+                    elif kind == "done":
+                        _stop_timer()
+                        down_v = payload.get("down")
+                        up_v = payload.get("up")
+                        up_st = payload.get("up_st")
+                        if up_v is not None:
+                            _update_gauge(up_gauge, up_v)
+                        elif up_st == "http_403":
+                            _update_gauge(up_gauge, 0.0, text_override="N/A", unit_text="Blocked")
+                        else:
+                            _update_gauge(up_gauge, 0.0, text_override="N/A", unit_text="Unavailable")
+
+                        if down_v is None and up_v is None:
+                            status_label.config(text="⚠ No internet connection detected", fg=col_err)
+                            print("Speed test function failed. No internet connection")
+                        elif up_v is None:
+                            status_label.config(text="✔ Download Completed (Upload N/A)", fg=col_warn)
+                            print(f"Speed test completed: Down={down_v} Mbps, Upload=N/A ({up_st})")
+                        else:
+                            status_label.config(text="✔ Speed Test Completed", fg=col_down)
+                            print(f"Speed test completed: Down={down_v} Mbps, Up={up_v} Mbps")
+
+                        run_again_btn.config(state="normal")
+                        close_btn.config(text="Close")
+
+                state["poll_job"] = show_speed.after(60, _poll_events)
             except (tk.TclError, RuntimeError):
-                speed_closed[0] = True
+                state["closed"] = True
 
-        def run_speed_test():
-            avg = _measure_download_speed()
-            if cancel_event.is_set():
-                return
-            result_queue.put(avg)
-
-        show_speed._poll_job = show_speed.after(40, _poll_speed_result)
-        threading.Thread(target=run_speed_test, daemon=True).start()
+        state["poll_job"] = show_speed.after(60, _poll_events)
+        _start_run()
 
         # Show only after the window is completely built
-        _apply_dark_titlebar(show_speed)
         attach_native_modal(self.parent, show_speed)
 
 

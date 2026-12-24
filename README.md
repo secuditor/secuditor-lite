@@ -124,8 +124,8 @@ Switch between them directly from the toolbar.
 ## Getting Started – Windows Release
 
 ### 1️⃣ Download
-- #### [SecuditorLite_2.5.0.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.5.0/SecuditorLite_2.5.0.zip) (21.7 MB)
-- **SHA-256:** d6d5021e524beaab68543a29f2eb6550da461448ebb947ba57aa8b682d211886
+- #### [SecuditorLite_2.5.1.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.5.1/SecuditorLite_2.5.1.zip) (21.7 MB)
+- **SHA-256:** f599c6ae8ba781aaa402639189cba61d4ce5077185631de3a7c3f0f4ebca8c9a
 
 ### 2️⃣ Extract & Run
 - Unzip the file
@@ -158,17 +158,19 @@ Switch between them directly from the toolbar.
 
 ## Safety Notice
 
-Secuditor Lite is an open-source, digitally signed security diagnostic tool for Windows.
+Secuditor Lite is an open-source security diagnostic tool for Windows.
 
-For your security, download the software only from the official distribution channels listed on our website or the project's official GitHub repository.
+Official Windows releases are digitally signed by **Menahem Levinski**. This is the only authorized publisher signature for official Secuditor Lite releases.
 
-Some antivirus or endpoint security products may incorrectly flag or block the application (false positive detections).
+Modified, rebuilt, repackaged, or otherwise unofficial versions are not official Secuditor Lite releases, even if they are based on the project's open-source code.
 
-If you believe the detection is incorrect, verify the application's digital signature and download source before considering an antivirus exception or restoring the file from quarantine. If you are unsure, contact the developer.
+You can verify the integrity of a downloaded ZIP file by calculating its SHA-256 hash and comparing it with the checksum published on the official release page.
+
+For your security, download Secuditor Lite only from the official distribution channels listed on our website or the project's official GitHub repository.
 
 ### Microsoft Defender SmartScreen
 
-Microsoft Defender SmartScreen may display a warning when running Secuditor Lite because it is a relatively new application and may not yet have established sufficient reputation.
+Microsoft Defender SmartScreen may display a warning when running Secuditor Lite because it is a relatively new application.
 
 If you encounter a SmartScreen warning:
 

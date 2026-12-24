@@ -13,7 +13,7 @@ import ssl
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse, unquote, urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -50,7 +50,7 @@ def _new_hybrid_session():
 _DEFAULT_CONFIG = {
     "app": {
         "name": "Secuditor Lite",
-        "version": "2.5.0",
+        "version": "2.5.1",
         "copyright": "Copyright © 2026 Menahem Levinski. All rights reserved.",
         "default_theme": "light",
     },
@@ -65,7 +65,6 @@ _DEFAULT_CONFIG = {
         "version_url": "https://updates.secuditor.com/version.json",
         "oui_version_url": "https://updates.secuditor.com/oui-version.json",
         "oui_csv_url": "https://updates.secuditor.com/oui.csv",
-        "oui_client_version": "5.0",
     },
 }
 
@@ -121,7 +120,10 @@ def _is_safe_oui_url(url):
     """Enforce HTTPS + allowlisted Secuditor host for OUI update URLs."""
     if not isinstance(url, str):
         return False
-    parsed = urlparse(url.strip())
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        return False
+    parsed = urlparse(cleaned)
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or host not in _ALLOWED_OUI_HOSTS:
         return False
@@ -133,30 +135,75 @@ def _is_safe_oui_url(url):
     except ValueError:
         return False
     raw_path = parsed.path or ""
+    if not raw_path or raw_path == "/":
+        return False
     decoded = unquote(raw_path)
     decoded_twice = unquote(decoded)
     for candidate in (raw_path, decoded, decoded_twice):
         if "\\" in candidate or ".." in candidate.split("/"):
             return False
-    return bool(posixpath.normpath(decoded))
+    norm_p = posixpath.normpath(decoded)
+    return bool(norm_p and norm_p not in (".", "/"))
+
+
+def _safe_get_validated(session, url, validator, headers=None, timeout=4, max_redirects=3, max_bytes=16 * 1024 * 1024):
+    """Perform an HTTPS GET while re-validating every redirect hop against `validator` and capping response size."""
+    current_url = url.strip() if isinstance(url, str) else ""
+    if not validator(current_url):
+        raise ValueError(f"Blocked unsafe URL: {current_url}")
+    for _hop in range(max_redirects + 1):
+        resp = session.get(
+            current_url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = (resp.headers.get("Location") or "").strip()
+            resp.close()
+            if not location:
+                raise ValueError("Redirect missing Location header")
+            next_url = urljoin(current_url, location)
+            if not validator(next_url):
+                raise ValueError(f"Blocked unsafe redirect target: {next_url}")
+            current_url = next_url
+            continue
+        try:
+            resp.raise_for_status()
+            chunks = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Response exceeded maximum allowed size ({max_bytes} bytes)")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            resp.close()
+    raise ValueError("Too many HTTP redirects")
 
 
 _raw_oui_ver_url = get_config_value("updates", "oui_version_url", _DEFAULT_CONFIG["updates"]["oui_version_url"])
 _raw_oui_csv_url = get_config_value("updates", "oui_csv_url", _DEFAULT_CONFIG["updates"]["oui_csv_url"])
 
-UPVER = get_config_value("updates", "oui_client_version", _DEFAULT_CONFIG["updates"]["oui_client_version"])
+UPVER = get_config_value("app", "version", _DEFAULT_CONFIG["app"]["version"])
 
 
 def get_client_user_agent():
-    """Return the canonical Secuditor-Lite User-Agent using updates.oui_client_version."""
+    """Return the canonical Secuditor-Lite/x.x.x User-Agent using app.version (stripping build suffixes like _debug)."""
     ver = str(
         get_config_value(
-            "updates",
-            "oui_client_version",
-            UPVER or _DEFAULT_CONFIG["updates"]["oui_client_version"],
+            "app",
+            "version",
+            UPVER or _DEFAULT_CONFIG["app"]["version"],
         )
     ).strip()
-    return f"Secuditor-Lite/{ver}" if ver else "Secuditor-Lite"
+    m = re.match(r"(\d+\.\d+(?:\.\d+)?)", ver)
+    clean_ver = m.group(1) if m else ver
+    return f"Secuditor-Lite/{clean_ver}" if clean_ver else "Secuditor-Lite"
 OUI_RESOURCE_URL = _raw_oui_ver_url if _is_safe_oui_url(_raw_oui_ver_url) else _DEFAULT_CONFIG["updates"]["oui_version_url"]
 OUI_CSV_URL = _raw_oui_csv_url if _is_safe_oui_url(_raw_oui_csv_url) else _DEFAULT_CONFIG["updates"]["oui_csv_url"]
 def _resolve_oui_db_path():
@@ -198,13 +245,15 @@ def _read_resource (timeout=4):
     }
 
     with _new_hybrid_session() as session:
-        response = session.get(
+        raw_body = _safe_get_validated(
+            session,
             OUI_RESOURCE_URL,
+            _is_safe_oui_url,
             headers=headers,
             timeout=timeout,
+            max_bytes=256 * 1024,
         )
-        response.raise_for_status()
-        resource = response.json()
+        resource = json.loads(raw_body.decode("utf-8"))
     if not isinstance(resource, dict):
         raise ValueError("Invalid OUI resource payload")
 
@@ -351,13 +400,14 @@ def update_oui_cache(timeout=4):
         )
 
         with _new_hybrid_session() as session:
-            response = session.get(
+            content = _safe_get_validated(
+                session,
                 url,
+                _is_safe_oui_url,
                 headers={"User-Agent": get_client_user_agent()},
                 timeout=timeout,
+                max_bytes=16 * 1024 * 1024,
             )
-            response.raise_for_status()
-            content = response.content
 
         actual_hash = hashlib.sha256(content).hexdigest()
         if actual_hash != expected_hash:

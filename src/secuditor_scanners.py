@@ -17,6 +17,8 @@ import subprocess
 import glob
 import platform
 import math
+import struct
+import warnings
 import psutil
 import socket
 import ssl
@@ -287,6 +289,92 @@ def _extract_short_issuer(issuer_dn, fallback=None, max_len=22):
 # ===== Check for SSL interception =====
 class SSLInspection:
 
+    _DEFAULT_PROBE_HOSTS = ("www.google.com", "www.microsoft.com", "www.cloudflare.com")
+    _DEPRECATED_TLS_VERSIONS = {"SSLv2", "SSLv3", "TLSv1", "TLSv1.0", "TLSv1.1"}
+    _WEAK_CIPHER_RE = re.compile(
+        r"(?:^|[-_])(NULL|EXPORT|RC4|DES|3DES|RC2|MD5|ANON|ADH|AECDH)(?:$|[-_])",
+        re.IGNORECASE,
+    )
+    _KNOWN_MITM_ROOT_RE = re.compile(
+        r"(fiddler|do_not_trust|mitmproxy|portswigger|burp\s*suite|charles\s*proxy|"
+        r"proxyman|owasp\s*zap|mkcert|superfish|edellroot|privdog|komodia|"
+        r"httptoolkit|whistle|reqable)",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _extract_der_from_reg_blob(blob: bytes):
+        """Extract raw X.509 DER bytes (CERT_CERT_PROP_ID = 32) from a Windows registry certificate Blob."""
+        if not isinstance(blob, (bytes, bytearray)):
+            return None
+        off = 0
+        total = len(blob)
+        while off + 12 <= total:
+            prop_id, _reserved, cb = struct.unpack_from("<III", blob, off)
+            off += 12
+            if cb > total - off:
+                break
+            if prop_id == 32 and cb > 0:
+                return bytes(blob[off:off + cb])
+            off += cb
+        return None
+
+    @classmethod
+    def _audit_hkcu_root_store(cls):
+        """Read-only audit of HKCU\\...\\SystemCertificates\\Root\\Certificates for user-installed root CAs (T1553.004)."""
+        all_roots = []
+        mitm_roots = []
+        root_issuer_tokens = set()
+        subkey = r"Software\Microsoft\SystemCertificates\Root\Certificates"
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                subkey,
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ) as k:
+                idx = 0
+                while idx < 100:
+                    try:
+                        thumbprint = winreg.EnumKey(k, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(k, thumbprint, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as ck:
+                            blob, _ = winreg.QueryValueEx(ck, "Blob")
+                        der = cls._extract_der_from_reg_blob(blob)
+                        if not der:
+                            continue
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            cert = x509.load_der_x509_certificate(der)
+                        cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+                        org_attrs = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
+                        cn = str(cn_attrs[0].value).strip() if cn_attrs else ""
+                        org = str(org_attrs[0].value).strip() if org_attrs else ""
+                        label = cn or org or cert.subject.rfc4514_string()
+                        combined = f"{cn} {org} {cert.subject.rfc4514_string()}"
+                        is_mitm = bool(cls._KNOWN_MITM_ROOT_RE.search(combined))
+                        entry = {
+                            "thumbprint": thumbprint.upper(),
+                            "cn": cn,
+                            "org": org,
+                            "label": label,
+                            "is_mitm_tool": is_mitm,
+                        }
+                        all_roots.append(entry)
+                        if is_mitm:
+                            mitm_roots.append(entry)
+                        for tok in (cn, org):
+                            if tok:
+                                root_issuer_tokens.add(tok.lower())
+                    except Exception:
+                        continue
+        except OSError:
+            pass
+        return all_roots, mitm_roots, root_issuer_tokens
+
     @staticmethod
     def _host_matches_pattern(host: str, pattern: str) -> bool:
         """Match a hostname against a certificate CN/SAN pattern including wildcards."""
@@ -338,7 +426,7 @@ class SSLInspection:
 
     @staticmethod
     def _parse_proxy_host_port(raw_proxy: str):
-        """Extract (host, port) for HTTPS from an env, WinINet, or WinHTTP proxy string."""
+        """Extract (host, port, scheme) for HTTPS from an env, WinINet, or WinHTTP proxy string."""
         if not raw_proxy:
             return None
         text = str(raw_proxy).strip()
@@ -347,26 +435,37 @@ class SSLInspection:
         chosen = None
         # Split on ';' or whitespace (WinHTTP uses space-separated scheme=host:port entries)
         tokens = [t.strip() for t in re.split(r"[;\s]+", text) if t.strip()]
-        if any("=" in tok for tok in tokens):
-            parts = {}
-            for seg in tokens:
-                if "=" in seg:
-                    k, v = seg.split("=", 1)
-                    parts[k.strip().lower()] = v.strip()
+        # Preserve precedence: if first token is bare (e.g. HKCU bare proxy before HKLM scheme-mapped), honor it
+        parts = {}
+        first_bare = None
+        for idx, seg in enumerate(tokens):
+            if "=" in seg:
+                k, v = seg.split("=", 1)
+                parts.setdefault(k.strip().lower(), v.strip())
+            elif first_bare is None:
+                first_bare = (idx, seg)
+        if first_bare is not None and first_bare[0] == 0:
+            chosen = first_bare[1]
+        elif parts:
             chosen = parts.get("https") or parts.get("http")
-        elif tokens:
-            chosen = tokens[0]
+        elif first_bare is not None:
+            chosen = first_bare[1]
         if not chosen:
             return None
         if "://" not in chosen:
             chosen = f"http://{chosen}"
         try:
             u = urlparse(chosen)
+            scheme = (u.scheme or "http").lower()
             # Only HTTP/HTTPS proxies support HTTP CONNECT tunneling (never send HTTP CONNECT to socks*://)
-            if (u.scheme or "").lower() not in ("http", "https"):
+            if scheme not in ("http", "https"):
                 return None
             if u.hostname:
-                return u.hostname, int(u.port or 8080)
+                default_port = 443 if scheme == "https" else 8080
+                port = int(u.port) if u.port is not None else default_port
+                if not (1 <= port <= 65535):
+                    return None
+                return u.hostname, port, scheme
         except Exception:
             return None
         return None
@@ -403,6 +502,8 @@ class SSLInspection:
     @classmethod
     def _open_tls_socket(cls, host: str, port: int, connect_host=None, proxy=None):
         """Open a direct TCP socket or HTTP CONNECT tunnel through an unauthenticated proxy."""
+        if not isinstance(host, str) or not host or any(ord(ch) < 32 or ch.isspace() for ch in host):
+            raise ValueError("Invalid target host for TLS probe")
         if not proxy:
             target = connect_host or host
             sock = socket.create_connection((target, port), timeout=5)
@@ -412,24 +513,45 @@ class SSLInspection:
                 peer_ip = None
             return sock, peer_ip
 
-        p_host, p_port = proxy
-        sock = socket.create_connection((p_host, p_port), timeout=5)
+        p_host = proxy[0]
+        p_port = proxy[1]
+        p_scheme = proxy[2] if len(proxy) >= 3 else "http"
+        if p_scheme == "https":
+            # Tunneling TLS-inside-TLS over an HTTPS proxy requires wrapping the proxy socket first
+            raw_sock = socket.create_connection((p_host, p_port), timeout=5)
+            try:
+                p_ctx = ssl.create_default_context()
+                sock = p_ctx.wrap_socket(raw_sock, server_hostname=p_host)
+            except Exception:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+                raise
+        else:
+            sock = socket.create_connection((p_host, p_port), timeout=5)
         try:
-            req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
-            sock.sendall(req.encode("ascii", errors="ignore"))
+            host_fmt = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+            req = f"CONNECT {host_fmt}:{port} HTTP/1.1\r\nHost: {host_fmt}:{port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+            sock.sendall(req.encode("ascii"))
             resp = b""
             while b"\r\n\r\n" not in resp and len(resp) < 8192:
                 chunk = sock.recv(1024)
                 if not chunk:
                     break
                 resp += chunk
-            first_line = resp.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-            if " 407 " in first_line:
+            if b"\r\n\r\n" not in resp:
+                sock.close()
+                raise OSError("Proxy CONNECT response headers incomplete or oversized")
+            first_line = resp.split(b"\r\n", 1)[0].decode("latin-1", errors="replace").strip()
+            m_status = re.match(r"^HTTP/\d\.\d\s+(\d{3})(?:\s|$)", first_line)
+            status_code = int(m_status.group(1)) if m_status else 0
+            if status_code == 407:
                 sock.close()
                 raise cls._ProxyAuthRequiredError("HTTPS proxy requires authentication (HTTP 407)")
-            if " 200 " not in first_line:
+            if status_code != 200:
                 sock.close()
-                raise OSError(f"Proxy CONNECT failed: {first_line.strip() or 'no response'}")
+                raise OSError(f"Proxy CONNECT failed: {first_line or 'no response'}")
             return sock, None
         except Exception:
             try:
@@ -440,11 +562,13 @@ class SSLInspection:
 
     @classmethod
     def _fetch_peer_cert(cls, host: str, port: int, context: ssl.SSLContext, connect_host=None, proxy=None):
-        """Connect (directly or via HTTP CONNECT proxy), perform TLS handshake, and return (DER, TLS version, peer IP)."""
+        """Connect (directly or via HTTP CONNECT proxy), perform TLS handshake, and return (DER, TLS version, cipher, peer IP)."""
         sock, peer_ip = cls._open_tls_socket(host, port, connect_host=connect_host, proxy=proxy)
         with sock:
             with context.wrap_socket(sock, server_hostname=host) as ssock:
-                return ssock.getpeercert(binary_form=True), ssock.version(), peer_ip
+                cipher_info = ssock.cipher()
+                cipher_name = cipher_info[0] if (isinstance(cipher_info, tuple) and cipher_info) else "Unknown"
+                return ssock.getpeercert(binary_form=True), ssock.version(), cipher_name, peer_ip
 
     def _verify_public_chain(self, host: str, port: int, expected_fingerprint=None, connect_host=None, proxy=None):
         """
@@ -462,7 +586,7 @@ class SSLInspection:
             public_ctx = ssl.create_default_context(cafile=certifi.where())
             public_ctx.check_hostname = True
             public_ctx.verify_mode = ssl.CERT_REQUIRED
-            pub_der, _, _ = self._fetch_peer_cert(host, port, public_ctx, connect_host=connect_host, proxy=proxy)
+            pub_der, _, _, _ = self._fetch_peer_cert(host, port, public_ctx, connect_host=connect_host, proxy=proxy)
             if expected_fingerprint is not None:
                 pub_fp = hashlib.sha256(pub_der).hexdigest()
                 if pub_fp != expected_fingerprint:
@@ -473,20 +597,9 @@ class SSLInspection:
         except Exception:
             return None
 
-    def check_ssl_inspection(self, host="www.google.com", port=443, use_cache=True):
-        global _ssl_inspection_cache
-
-        cache_key = (str(host or "").strip().lower(), port)
-        if (
-            use_cache
-            and cache_key in _ssl_inspection_cache
-            and not secuditor_modules.run_all_clicked
-            and not secuditor_modules.single_check
-        ):
-            return _ssl_inspection_cache[cache_key]
-
+    def _probe_single_host(self, host: str, port: int, configured_proxy=None, has_pac=False, hkcu_issuer_tokens=None):
+        """Run two-stage TLS verification against a single host:port."""
         try:
-            # --- Stage 1: Verify against Windows OS trust store first (with HTTP CONNECT proxy fallback) ---
             os_ctx = ssl.create_default_context()
             os_ctx.check_hostname = True
             os_ctx.verify_mode = ssl.CERT_REQUIRED
@@ -495,7 +608,8 @@ class SSLInspection:
             verify_error = None
             peer_ip = None
             active_proxy = None
-            configured_proxy, has_pac = self._get_configured_https_proxy()
+            proxy_fallback = False
+            route = "Direct"
 
             def _stage1_fetch(proxy_arg=None):
                 nonlocal os_trusted, verify_error
@@ -516,27 +630,60 @@ class SSLInspection:
                 # Probe through the configured HTTP/HTTPS proxy first so active MITM/corporate proxies
                 # are not bypassed when direct port 443 egress is also open; fall back to direct if unreachable.
                 active_proxy = configured_proxy
+                p_lbl = f"{configured_proxy[0]}:{configured_proxy[1]}"
                 try:
-                    der, tls_version, peer_ip = _stage1_fetch(proxy_arg=active_proxy)
+                    der, tls_version, cipher_suite, peer_ip = _stage1_fetch(proxy_arg=active_proxy)
+                    route = f"Via Proxy ({p_lbl})"
                 except self._ProxyAuthRequiredError as auth_err:
                     return {
+                        "host": host,
+                        "route": f"Via Proxy ({p_lbl})",
+                        "proxy_fallback": False,
                         "error": str(auth_err),
                         "ssl_interception_detected": False,
                         "interception_legit": False,
                         "interception_reason": str(auth_err),
                         "verdict": "Unknown",
                     }
+                except ssl.SSLError as tls_err:
+                    # Do NOT fall back to Direct on a TLS handshake error through an active proxy
+                    return {
+                        "host": host,
+                        "route": f"Via Proxy ({p_lbl})",
+                        "proxy_fallback": False,
+                        "error": f"TLS handshake error via proxy: {tls_err}",
+                        "ssl_interception_detected": True,
+                        "interception_legit": False,
+                        "interception_reason": f"TLS handshake failure via configured proxy ({getattr(tls_err, 'reason', None) or tls_err})",
+                        "verdict": "Suspicious",
+                    }
                 except (OSError, TimeoutError):
                     active_proxy = None
+                    proxy_fallback = True
                     os_trusted = True
                     verify_error = None
-                    der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
+                    der, tls_version, cipher_suite, peer_ip = _stage1_fetch(proxy_arg=None)
+                    route = f"Direct (configured proxy {p_lbl} unreachable)"
             else:
                 try:
-                    der, tls_version, peer_ip = _stage1_fetch(proxy_arg=None)
+                    der, tls_version, cipher_suite, peer_ip = _stage1_fetch(proxy_arg=None)
+                except ssl.SSLError as tls_err:
+                    return {
+                        "host": host,
+                        "route": "Direct",
+                        "proxy_fallback": False,
+                        "error": f"TLS handshake error: {tls_err}",
+                        "ssl_interception_detected": True,
+                        "interception_legit": False,
+                        "interception_reason": f"TLS handshake failure ({getattr(tls_err, 'reason', None) or tls_err})",
+                        "verdict": "Suspicious",
+                    }
                 except (OSError, TimeoutError) as direct_err:
                     if has_pac:
                         return {
+                            "host": host,
+                            "route": "Direct (PAC configured)",
+                            "proxy_fallback": False,
                             "error": f"Direct TLS blocked (PAC proxy configured): {direct_err}",
                             "ssl_interception_detected": False,
                             "interception_legit": False,
@@ -548,7 +695,6 @@ class SSLInspection:
             fingerprint_stage1 = hashlib.sha256(der).hexdigest()
 
             # --- Stage 2: Always check against public WebPKI roots (certifi) ---
-            # Also handles fresh/air-gapped Server Core where Windows CTL hasn't cached a public root yet.
             public_trusted = self._verify_public_chain(
                 host,
                 port,
@@ -557,7 +703,9 @@ class SSLInspection:
                 proxy=active_proxy,
             )
 
-            cert = x509.load_der_x509_certificate(der)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cert = x509.load_der_x509_certificate(der)
             issuer = cert.issuer.rfc4514_string()
             subject = cert.subject.rfc4514_string()
             cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
@@ -626,6 +774,10 @@ class SSLInspection:
             # --- Detection & classification ---
             issuer_fields = self._extract_issuer_fields(cert)
             matched_legit_vendor = self._matches_issuer_list(issuer_fields, LEGIT_ISSUERS)
+            issuer_in_hkcu = bool(
+                hkcu_issuer_tokens
+                and any(f.lower() in hkcu_issuer_tokens for f in issuer_fields)
+            )
 
             triggers = []
             trust_mismatch = False
@@ -647,10 +799,14 @@ class SSLInspection:
             elif public_trusted is None:
                 public_check_inconclusive = True
 
+            self_signed = (cert.subject == cert.issuer)
+            if self_signed:
+                triggers.append("Self-signed leaf certificate")
+
             validity_days = (not_after - not_before).days
-            unusual_lifetime = validity_days <= 0 or validity_days > 825
+            unusual_lifetime = validity_days <= 0 or validity_days > 398
             if unusual_lifetime:
-                triggers.append("Unusual certificate lifetime")
+                triggers.append(f"Unusual certificate lifetime ({validity_days} days)")
 
             if san:
                 host_matched = any(self._host_matches_pattern(host, s) for s in san)
@@ -661,20 +817,44 @@ class SSLInspection:
 
             weak_sig = sig_algo in ("md5", "sha1")
             if weak_sig:
-                triggers.append("Weak signature algorithm")
+                triggers.append(f"Weak signature algorithm ({sig_algo})")
 
-            inspected = trust_mismatch or (not host_matched)
+            weak_tls = str(tls_version or "") in self._DEPRECATED_TLS_VERSIONS
+            if weak_tls:
+                triggers.append(f"Deprecated TLS protocol ({tls_version})")
+
+            weak_cipher = bool(cipher_suite and self._WEAK_CIPHER_RE.search(cipher_suite))
+            if weak_cipher:
+                triggers.append(f"Weak cipher suite ({cipher_suite})")
+
+            weak_key = (key_strength == "Weak")
+            if weak_key:
+                triggers.append(f"Weak public key ({key_type} {key_bits}-bit)")
+
+            inspected = trust_mismatch or (not host_matched) or self_signed
             legit = False
             reason = None
 
             if inspected:
-                if (not os_trusted and not os_root_uncached) or not host_matched or weak_sig or unusual_lifetime:
+                if (
+                    (not os_trusted and not os_root_uncached)
+                    or not host_matched
+                    or self_signed
+                    or weak_sig
+                    or weak_tls
+                    or weak_cipher
+                    or weak_key
+                    or unusual_lifetime
+                ):
                     verdict = "Suspicious"
                     reason = ", ".join(triggers)
-                elif os_trusted and public_trusted is False and matched_legit_vendor:
+                elif os_trusted and public_trusted is False and matched_legit_vendor and not issuer_in_hkcu:
                     legit = True
                     verdict = "Likely Legitimate"
                     reason = f"OS-trusted non-public CA matching {matched_legit_vendor} (name match)"
+                elif os_trusted and public_trusted is False and issuer_in_hkcu:
+                    verdict = "Suspicious"
+                    reason = "User-scoped HKCU root CA intercepting TLS"
                 else:
                     verdict = "Suspicious"
                     reason = ", ".join(triggers)
@@ -690,40 +870,128 @@ class SSLInspection:
             else:
                 verdict = "Not Detected"
 
-            ssl_result = {
+            return {
                 "host": host,
+                "route": route,
+                "proxy_fallback": proxy_fallback,
                 "subject": subject,
                 "issuer": issuer,
                 "common_name": common_name or "N/A",
                 "san": san,
                 "valid_from": not_before.isoformat(),
                 "valid_to": not_after.isoformat(),
-
                 "fingerprint_sha256": fingerprint,
                 "signature_algo": sig_algo,
                 "tls_version": tls_version,
-
+                "cipher_suite": cipher_suite,
                 "key_type": key_type,
                 "key_bits": key_bits,
                 "key_strength": key_strength,
-
                 "ssl_interception_detected": inspected,
                 "interception_legit": legit,
                 "interception_reason": reason,
-                "verdict": verdict
+                "verdict": verdict,
             }
-            if use_cache:
-                _ssl_inspection_cache[cache_key] = ssl_result
-            return ssl_result
-
         except Exception as e:
             return {
+                "host": host,
+                "route": "Unavailable",
+                "proxy_fallback": False,
                 "error": str(e),
                 "ssl_interception_detected": False,
                 "interception_legit": False,
                 "interception_reason": str(e),
-                "verdict": "Unknown"
+                "verdict": "Unknown",
             }
+
+    def check_ssl_inspection(self, host="www.google.com", port=443, use_cache=True):
+        global _ssl_inspection_cache
+
+        host_norm = str(host or "").strip().lower()
+        cache_key = (host_norm, port)
+        if (
+            use_cache
+            and cache_key in _ssl_inspection_cache
+            and not secuditor_modules.run_all_clicked
+            and not secuditor_modules.single_check
+        ):
+            return _ssl_inspection_cache[cache_key]
+
+        hkcu_roots, hkcu_mitm_roots, hkcu_issuer_tokens = self._audit_hkcu_root_store()
+        configured_proxy, has_pac = self._get_configured_https_proxy()
+
+        targets = self._DEFAULT_PROBE_HOSTS if (host_norm == "www.google.com" and port == 443) else (host,)
+        probed_hosts = []
+        clean_results = []
+        chosen = None
+        last_unknown = None
+
+        for target_host in targets:
+            res = self._probe_single_host(
+                target_host,
+                port,
+                configured_proxy=configured_proxy,
+                has_pac=has_pac,
+                hkcu_issuer_tokens=hkcu_issuer_tokens,
+            )
+            probed_hosts.append(target_host)
+            v = res.get("verdict")
+            if v == "Suspicious":
+                chosen = res
+                break
+            if v == "Likely Legitimate":
+                chosen = res
+                break
+            if v == "Not Detected":
+                clean_results.append(res)
+                if len(clean_results) >= 2:
+                    chosen = clean_results[0]
+                    break
+            else:
+                last_unknown = res
+                # Stop probing immediately on proxy auth requirement (407) or PAC block
+                if "407" in str(res.get("error") or "") or "PAC proxy" in str(res.get("error") or ""):
+                    break
+
+        if chosen is None:
+            if clean_results:
+                chosen = clean_results[0]
+            else:
+                chosen = last_unknown or {
+                    "host": host,
+                    "route": "Unavailable",
+                    "proxy_fallback": False,
+                    "error": "No TLS probe target reachable",
+                    "ssl_interception_detected": False,
+                    "interception_legit": False,
+                    "interception_reason": "No TLS probe target reachable",
+                    "verdict": "Unknown",
+                }
+
+        chosen["probed_hosts"] = probed_hosts
+        chosen["hkcu_root_cas"] = [
+            f"{r['label']} [{r['thumbprint'][:12]}]" for r in hkcu_roots
+        ]
+        chosen["hkcu_mitm_root_cas"] = [
+            f"{r['label']} [{r['thumbprint'][:12]}]" for r in hkcu_mitm_roots
+        ]
+
+        # Escalate known MITM/proxy root CAs in HKCU Root Store even if live probes were bypassed or offline
+        if hkcu_mitm_roots:
+            mitm_labels = ", ".join(r["label"] for r in hkcu_mitm_roots[:3])
+            mitm_note = f"User-installed MITM/proxy root CA in HKCU Root Store ({mitm_labels})"
+            if chosen.get("verdict") != "Suspicious":
+                chosen["verdict"] = "Suspicious"
+                chosen["interception_legit"] = False
+                prev_reason = chosen.get("interception_reason")
+                chosen["interception_reason"] = f"{prev_reason}; {mitm_note}" if prev_reason else mitm_note
+            elif mitm_note not in str(chosen.get("interception_reason") or ""):
+                prev_reason = chosen.get("interception_reason")
+                chosen["interception_reason"] = f"{prev_reason}; {mitm_note}" if prev_reason else mitm_note
+
+        if use_cache and chosen.get("verdict") != "Unknown":
+            _ssl_inspection_cache[cache_key] = chosen
+        return chosen
 
     @staticmethod
     def _format_illustration(result):
@@ -792,9 +1060,12 @@ class SSLInspection:
         report.append(self._format_illustration(result))
         report.append("–" * 50)
 
+        probed_str = ", ".join(result.get("probed_hosts") or []) or str(result.get("host") or "N/A")
         report.append(
             "Session:\n"
             f"  Host: {result.get('host')}\n"
+            f"  Route: {result.get('route') or 'Direct'}\n"
+            f"  Probed Targets: {probed_str}\n"
             f"  Subject: {result.get('subject')}\n"
             f"  Issuer: {result.get('issuer')}\n"
             f"  Common Name: {result.get('common_name')}\n"
@@ -810,10 +1081,25 @@ class SSLInspection:
             f"  Fingerprint (SHA256): {result.get('fingerprint_sha256')}\n"
             f"  Signature Algorithm: {result.get('signature_algo')}\n"
             f"  TLS Version: {result.get('tls_version')}\n"
+            f"  Cipher Suite: {result.get('cipher_suite') or 'N/A'}\n"
             f"  Key Type: {result.get('key_type')}\n"
             f"  Key Bits: {result.get('key_bits')}\n"
             f"  Key Strength: {result.get('key_strength')}"
         )
+
+        hkcu_roots = result.get("hkcu_root_cas") or []
+        hkcu_mitm_set = set(result.get("hkcu_mitm_root_cas") or [])
+        report.append("–" * 50)
+        if not hkcu_roots:
+            report.append("User Root Store (HKCU):\n  None detected")
+        else:
+            root_lines = ["User Root Store (HKCU):"]
+            for entry in hkcu_roots[:10]:
+                prefix = "  [!] " if entry in hkcu_mitm_set else "  - "
+                root_lines.append(f"{prefix}{entry}")
+            if len(hkcu_roots) > 10:
+                root_lines.append(f"  ... (+{len(hkcu_roots) - 10} more)")
+            report.append("\n".join(root_lines))
 
         return "\n".join(report)
 
@@ -824,18 +1110,62 @@ class SuspiciousProxy:
         "chisel", "ngrok", "frpc", "frps", "gost", "mitmdump",
         "mitmweb", "mitmproxy", "fiddler", "burpsuite", "socat",
         "plink", "proxifier", "tor", "stunnel",
+        "ligolo-ng", "bore", "rathole",
     }
     _LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
     _TOR_PORTS = {9050, 9150}
+    _SOCKS_PORTS = {1080}
 
     @staticmethod
     def _read_reg(hive, subkey, name, default=None):
         try:
-            with winreg.OpenKey(hive, subkey) as key:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
                 val, _ = winreg.QueryValueEx(key, name)
                 return val
         except OSError:
             return default
+
+    @staticmethod
+    def _sanitize_proxy_value(raw_value):
+        """Redact embedded user:pass@ credentials (including passwords with @ or /) in proxy strings."""
+        if not isinstance(raw_value, str) or not raw_value:
+            return raw_value, False
+        has_creds = False
+
+        def _redact_token(tok: str) -> str:
+            nonlocal has_creds
+            if "@" not in tok:
+                return tok
+            prefix = ""
+            rest = tok
+            # Preserve optional WinINet/WinHTTP 'scheme=' prefix
+            kv_m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*=)(.*)$", rest)
+            if kv_m and "://" not in kv_m.group(1):
+                prefix += kv_m.group(1)
+                rest = kv_m.group(2)
+            # Preserve optional 'scheme://'
+            sch_m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)(.*)$", rest)
+            if sch_m:
+                prefix += sch_m.group(1)
+                rest = sch_m.group(2)
+            # Split authority from trailing path/query on the first '/' AFTER the rightmost '@'
+            at_idx = rest.rfind("@")
+            if at_idx <= 0:
+                return tok
+            userinfo = rest[:at_idx]
+            hostpart = rest[at_idx + 1:]
+            if not hostpart or ":" not in userinfo:
+                return tok
+            user = userinfo.split(":", 1)[0]
+            has_creds = True
+            return f"{prefix}{user}:***@{hostpart}"
+
+        parts = re.split(r"([;\s]+)", raw_value)
+        redacted = "".join(
+            part if (not part or re.fullmatch(r"[;\s]+", part)) else _redact_token(part)
+            for part in parts
+        )
+        return redacted, has_creds
 
     @classmethod
     def _is_loopback_host(cls, host):
@@ -960,22 +1290,108 @@ class SuspiciousProxy:
 
             pid = c.pid
             name, exe = "Unknown", ""
+            access_denied = False
             if pid:
                 try:
                     proc = psutil.Process(pid)
                     name = proc.name() or "Unknown"
-                    exe = proc.exe() or ""
-                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    try:
+                        exe = proc.exe() or ""
+                    except psutil.AccessDenied:
+                        access_denied = True
+                except psutil.AccessDenied:
+                    access_denied = True
+                except (psutil.NoSuchProcess, OSError):
                     pass
 
-            sig_status, signer = cls._get_authenticode_info(exe)
+            sig_status, signer = cls._get_authenticode_info(exe) if exe else ("Unknown", "")
             return {
                 "pid": pid,
                 "name": name,
                 "path": exe,
                 "signature": sig_status,
                 "signer": signer,
+                "access_denied": access_denied,
             }
+        return None
+
+    @classmethod
+    def _scan_unregistered_proxy_listeners(cls, configured_ports, suspicious_locs):
+        """Detect active tunnel/MITM tools or suspicious Tor/SOCKS listeners even when ProxyEnable=0."""
+        findings = []
+        seen = set()
+        try:
+            conns = psutil.net_connections(kind="inet")
+        except Exception:
+            return findings
+
+        for c in conns:
+            if c.status != psutil.CONN_LISTEN or not c.laddr:
+                continue
+            lport = c.laddr.port
+            if not lport or lport in configured_ports:
+                continue
+            pid = c.pid
+            key = (pid, lport)
+            if key in seen:
+                continue
+
+            name, exe = "Unknown", ""
+            access_denied = False
+            if pid:
+                try:
+                    proc = psutil.Process(pid)
+                    name = proc.name() or "Unknown"
+                    try:
+                        exe = proc.exe() or ""
+                    except psutil.AccessDenied:
+                        access_denied = True
+                except psutil.AccessDenied:
+                    access_denied = True
+                except (psutil.NoSuchProcess, OSError):
+                    pass
+
+            proc_stem = os.path.splitext(name.lower())[0]
+            proc_path_l = os.path.normcase(exe).lower() if exe else ""
+
+            reason = None
+            cached_sig = None
+            if proc_stem in cls._KNOWN_TUNNEL_TOOLS:
+                reason = f"Active tunnel/MITM listener ({name} on port {lport})"
+            elif lport in cls._TOR_PORTS:
+                reason = f"Active Tor/SOCKS listener on port {lport} ({name})"
+            elif lport in cls._SOCKS_PORTS:
+                if exe:
+                    cached_sig = cls._get_authenticode_info(exe)
+                    sig = cached_sig[0]
+                    in_susp_path = bool(proc_path_l and any(loc in proc_path_l for loc in suspicious_locs))
+                    if sig != "Valid" or in_susp_path:
+                        reason = f"Suspicious SOCKS listener on port {lport} ({name}: {sig})"
+                elif not access_denied:
+                    reason = f"Suspicious SOCKS listener on port {lport} ({name}: Unknown)"
+
+            if reason:
+                seen.add(key)
+                sig_status, signer = cached_sig if cached_sig is not None else (cls._get_authenticode_info(exe) if exe else ("Unknown", ""))
+                findings.append({
+                    "pid": pid,
+                    "port": lport,
+                    "name": name,
+                    "path": exe,
+                    "signature": sig_status,
+                    "signer": signer,
+                    "reason": reason,
+                })
+                if len(findings) >= 10:
+                    break
+        return findings
+
+    @classmethod
+    def _read_wpad_flag_from_blob(cls, hive, user_sub):
+        """Inspect byte 8 bit 0x08 of Connections\\DefaultConnectionSettings (Win10/11 real WPAD state)."""
+        blob = cls._read_reg(hive, user_sub + r"\Connections", "DefaultConnectionSettings")
+        if isinstance(blob, (bytes, bytearray)) and len(blob) >= 9:
+            return bool(blob[8] & 0x08)
         return None
 
     @classmethod
@@ -990,16 +1406,26 @@ class SuspiciousProxy:
         hkcu_enable = cls._read_reg(winreg.HKEY_CURRENT_USER, user_sub, "ProxyEnable", 0)
         hkcu_server = _clean_str(cls._read_reg(winreg.HKEY_CURRENT_USER, user_sub, "ProxyServer"))
         hkcu_pac = _clean_str(cls._read_reg(winreg.HKEY_CURRENT_USER, user_sub, "AutoConfigURL"))
-        hkcu_auto = bool(cls._read_reg(winreg.HKEY_CURRENT_USER, user_sub, "AutoDetect", 0))
+        hkcu_override = _clean_str(cls._read_reg(winreg.HKEY_CURRENT_USER, user_sub, "ProxyOverride"))
+        hkcu_auto_dword = cls._read_reg(winreg.HKEY_CURRENT_USER, user_sub, "AutoDetect")
 
         hklm_enable = cls._read_reg(winreg.HKEY_LOCAL_MACHINE, user_sub, "ProxyEnable", 0)
         hklm_server = _clean_str(cls._read_reg(winreg.HKEY_LOCAL_MACHINE, user_sub, "ProxyServer"))
         hklm_pac = _clean_str(cls._read_reg(winreg.HKEY_LOCAL_MACHINE, user_sub, "AutoConfigURL"))
+        hklm_override = _clean_str(cls._read_reg(winreg.HKEY_LOCAL_MACHINE, user_sub, "ProxyOverride"))
 
         pol_per_user = cls._read_reg(winreg.HKEY_LOCAL_MACHINE, policy_sub, "ProxySettingsPerUser")
         pol_enable = cls._read_reg(winreg.HKEY_LOCAL_MACHINE, policy_sub, "ProxyEnable", 0)
         pol_server = _clean_str(cls._read_reg(winreg.HKEY_LOCAL_MACHINE, policy_sub, "ProxyServer"))
         pol_pac = _clean_str(cls._read_reg(winreg.HKEY_LOCAL_MACHINE, policy_sub, "AutoConfigURL"))
+
+        # Prefer DefaultConnectionSettings binary bit 0x08 (real Win10/11 Settings toggle), fallback to AutoDetect DWORD
+        blob_hive = winreg.HKEY_LOCAL_MACHINE if pol_per_user == 0 else winreg.HKEY_CURRENT_USER
+        blob_wpad = cls._read_wpad_flag_from_blob(blob_hive, user_sub)
+        if blob_wpad is not None:
+            autodetect = blob_wpad
+        else:
+            autodetect = bool(hkcu_auto_dword)
 
         manual = None
         raw_manual = ""
@@ -1010,6 +1436,7 @@ class SuspiciousProxy:
                 (hkcu_enable, hkcu_server, ""),
             ]
             pac = hklm_pac or pol_pac or hkcu_pac
+            override = hklm_override or hkcu_override
         else:
             sources = [
                 (hkcu_enable, hkcu_server, ""),
@@ -1017,6 +1444,7 @@ class SuspiciousProxy:
                 (pol_enable, pol_server, "[Policy] "),
             ]
             pac = hkcu_pac or hklm_pac or pol_pac
+            override = hkcu_override or hklm_override
 
         manual_parts = []
         raw_manual_parts = []
@@ -1034,7 +1462,8 @@ class SuspiciousProxy:
             "manual": manual,
             "raw_manual": raw_manual,
             "pac": pac,
-            "autodetect": hkcu_auto,
+            "override": override,
+            "autodetect": autodetect,
             "policy_enforced": bool((pol_enable and pol_server) or pol_pac) or (pol_per_user == 0),
         }
 
@@ -1114,28 +1543,89 @@ class SuspiciousProxy:
 
     @classmethod
     def _collect_env_proxies(cls):
+        """Collect HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and NO_PROXY across Process, HKCU, and HKLM without shadowing."""
         vars_to_check = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
-        found = {}
+        entries = []
+        seen_kv = set()
+        no_proxy_vals = []
 
         for k in vars_to_check:
             val = os.environ.get(k) or os.environ.get(k.lower())
             if val and str(val).strip():
-                found[k] = str(val).strip()
+                vs = str(val).strip()
+                if (k, vs) not in seen_kv:
+                    seen_kv.add((k, vs))
+                    entries.append(("Process", k, vs))
 
-        for hive, subkey in (
-            (winreg.HKEY_CURRENT_USER, r"Environment"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        np_proc = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
+        if np_proc and str(np_proc).strip():
+            no_proxy_vals.append(str(np_proc).strip())
+
+        for scope_lbl, hive, subkey in (
+            ("HKCU", winreg.HKEY_CURRENT_USER, r"Environment"),
+            ("HKLM", winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
         ):
             for k in vars_to_check:
                 val = cls._read_reg(hive, subkey, k)
-                if val and str(val).strip() and k not in found:
-                    found[k] = str(val).strip()
+                if val and str(val).strip():
+                    vs = str(val).strip()
+                    if (k, vs) not in seen_kv:
+                        seen_kv.add((k, vs))
+                        entries.append((scope_lbl, k, vs))
+            np_reg = cls._read_reg(hive, subkey, "NO_PROXY")
+            if np_reg and str(np_reg).strip() and str(np_reg).strip() not in no_proxy_vals:
+                no_proxy_vals.append(str(np_reg).strip())
 
-        return found
+        return entries, no_proxy_vals
 
     @staticmethod
     def _collect_portproxy_rules():
+        """Read netsh portproxy rules directly from HKLM PortProxy registry (locale-independent, zero subprocess)."""
         rules = []
+        reg_ok = False
+        base = r"SYSTEM\CurrentControlSet\Services\PortProxy"
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                base,
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ):
+                reg_ok = True
+        except FileNotFoundError:
+            # PortProxy service key absent -> no rules configured
+            return rules
+        except OSError:
+            reg_ok = False
+
+        if reg_ok:
+            for family in ("v4tov4", "v4tov6", "v6tov4", "v6tov6"):
+                sub = f"{base}\\{family}\\tcp"
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        sub,
+                        0,
+                        winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+                    ) as k:
+                        idx = 0
+                        while True:
+                            try:
+                                name, data, _ = winreg.EnumValue(k, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            listen_s = str(name or "").replace("/", ":")
+                            conn_s = str(data or "").replace("/", ":")
+                            if listen_s and conn_s:
+                                rules.append(f"{listen_s} -> {conn_s} ({family})")
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
+            return rules
+
+        # Fallback to netsh only if registry read failed (e.g. PermissionError)
         try:
             out = _run_check_output(["netsh", "interface", "portproxy", "show", "all"], timeout=5)
             for line in out.splitlines():
@@ -1160,35 +1650,48 @@ class SuspiciousProxy:
         try:
             wininet = self._collect_wininet()
             winhttp_display, winhttp_raw, winhttp_pac = self._collect_winhttp()
-            env_proxies = self._collect_env_proxies()
+            env_entries, env_no_proxy = self._collect_env_proxies()
             portproxy_rules = self._collect_portproxy_rules()
+
+            # Redact any embedded user:password@ credentials before storing/displaying
+            has_plaintext_creds = False
+            wininet_manual_safe, c1 = self._sanitize_proxy_value(wininet["manual"])
+            winhttp_disp_safe, c2 = self._sanitize_proxy_value(winhttp_display)
+            wininet_pac_safe, c3 = self._sanitize_proxy_value(wininet["pac"])
+            winhttp_pac_safe, c4 = self._sanitize_proxy_value(winhttp_pac)
+            has_plaintext_creds = c1 or c2 or c3 or c4
+
+            env_safe_parts = []
+            for scope_lbl, k, raw_v in env_entries:
+                safe_v, c_env = self._sanitize_proxy_value(raw_v)
+                if c_env:
+                    has_plaintext_creds = True
+                prefix = "" if scope_lbl == "Process" else f"[{scope_lbl}] "
+                env_safe_parts.append(f"{prefix}{k}={safe_v}")
 
             endpoints = []
             if wininet["raw_manual"]:
                 endpoints.extend(self._parse_proxy_endpoints(wininet["raw_manual"]))
             if winhttp_raw:
                 endpoints.extend(self._parse_proxy_endpoints(winhttp_raw))
-            for val in env_proxies.values():
+            for _sc, _k, val in env_entries:
                 endpoints.extend(self._parse_proxy_endpoints(val))
-
-            proxy_detected = bool(
-                wininet["manual"]
-                or wininet["pac"]
-                or winhttp_raw
-                or winhttp_pac
-                or env_proxies
-                or portproxy_rules
-            )
 
             triggers = []
             high_risk_triggers = set()
             suspicious_locs = {p.lower() for p in SUSPICIOUS_EXECUTABLE_LOCATIONS}
 
+            if has_plaintext_creds:
+                msg = "Plaintext credentials in proxy configuration"
+                triggers.append(msg)
+                high_risk_triggers.add(msg)
+
             target_host = None
             target_port = None
-            listener_info = None
+            listeners = []
+            configured_loopback_ports = set()
 
-            # Evaluate configured proxy endpoints
+            # Evaluate ALL configured proxy endpoints
             for scheme, host, port in endpoints:
                 if target_host is None:
                     target_host, target_port = host, port
@@ -1206,14 +1709,21 @@ class SuspiciousProxy:
                         high_risk_triggers.add(msg)
 
                 if self._is_loopback_host(host) and port:
+                    configured_loopback_ports.add(port)
                     info = self._find_listener_for_port(port, host)
-                    if listener_info is None:
-                        listener_info = info
                     if not info:
                         msg = f"Unowned/inactive local proxy on port {port}"
                         if msg not in triggers:
                             triggers.append(msg)
                     else:
+                        if all(
+                            not (x.get("pid") == info.get("pid") and x.get("port") == port)
+                            for x in listeners
+                        ):
+                            info_copy = dict(info)
+                            info_copy["port"] = port
+                            listeners.append(info_copy)
+
                         proc_stem = os.path.splitext((info.get("name") or "").lower())[0]
                         proc_path_l = os.path.normcase(info.get("path") or "").lower()
                         sig = info.get("signature", "Unknown")
@@ -1231,14 +1741,30 @@ class SuspiciousProxy:
                                 high_risk_triggers.add(msg)
 
                         if sig != "Valid":
-                            msg = f"Untrusted/unsigned local proxy listener ({info.get('name')}: {sig})"
-                            if msg not in triggers:
-                                triggers.append(msg)
-                                high_risk_triggers.add(msg)
+                            if info.get("access_denied") and not info.get("path"):
+                                msg = f"System-level local proxy listener ({info.get('name')} — run as Admin to verify signature)"
+                                if msg not in triggers:
+                                    triggers.append(msg)
+                            else:
+                                msg = f"Untrusted/unsigned local proxy listener ({info.get('name')}: {sig})"
+                                if msg not in triggers:
+                                    triggers.append(msg)
+                                    high_risk_triggers.add(msg)
+
+            # Scan for unregistered local tunnel/MITM/Tor/SOCKS listeners (even when ProxyEnable=0)
+            unregistered = self._scan_unregistered_proxy_listeners(
+                configured_loopback_ports,
+                suspicious_locs,
+            )
+            for u in unregistered:
+                msg = u["reason"]
+                if msg not in triggers:
+                    triggers.append(msg)
+                    high_risk_triggers.add(msg)
 
             # Evaluate PAC URL(s) from WinINet and WinHTTP AdvProxy
             seen_pacs = set()
-            for pac_url in (wininet["pac"], winhttp_pac):
+            for pac_url in (wininet_pac_safe, winhttp_pac_safe):
                 if not pac_url or pac_url in seen_pacs:
                     continue
                 seen_pacs.add(pac_url)
@@ -1267,19 +1793,37 @@ class SuspiciousProxy:
                 triggers.append(msg)
                 high_risk_triggers.add(msg)
 
-            # Check whether active proxy matches a legitimate enterprise / Microsoft signer
+            proxy_detected = bool(
+                wininet["manual"]
+                or wininet["pac"]
+                or winhttp_raw
+                or winhttp_pac
+                or env_entries
+                or portproxy_rules
+                or unregistered
+            )
+
+            # Check whether ALL active configured loopback listeners match a legitimate enterprise / Microsoft signer
             legit = False
             legit_reason = None
-            if listener_info and listener_info.get("signature") == "Valid":
-                signer_l = (listener_info.get("signer") or "").lower()
-                for vendor in LEGIT_ISSUERS:
-                    if vendor.lower() in signer_l:
-                        legit = True
-                        legit_reason = f"Signed by {vendor}"
+            legit_candidates = list(LEGIT_ISSUERS) + ["Microsoft"]
+            if listeners and not unregistered:
+                matched_vendors = []
+                all_valid = True
+                for li in listeners:
+                    if li.get("signature") != "Valid":
+                        all_valid = False
                         break
-                if not legit and "microsoft" in signer_l:
+                    signer = (li.get("signer") or "").strip()
+                    vendor_hit = SSLInspection._matches_issuer_list([signer], legit_candidates)
+                    if not vendor_hit:
+                        all_valid = False
+                        break
+                    if vendor_hit not in matched_vendors:
+                        matched_vendors.append(vendor_hit)
+                if all_valid and matched_vendors:
                     legit = True
-                    legit_reason = "Signed by Microsoft"
+                    legit_reason = f"Signed by {', '.join(matched_vendors)}"
 
             if not legit and wininet["policy_enforced"] and not high_risk_triggers:
                 legit = True
@@ -1298,7 +1842,24 @@ class SuspiciousProxy:
                 verdict = "Suspicious"
                 reason = ", ".join(triggers)
 
-            env_summary = ", ".join(f"{k}={v}" for k, v in env_proxies.items()) if env_proxies else "None"
+            env_summary = ", ".join(env_safe_parts) if env_safe_parts else "None"
+            bypass_parts = []
+            if wininet.get("override"):
+                bypass_parts.append(wininet["override"])
+            for np_val in env_no_proxy:
+                if np_val not in bypass_parts:
+                    bypass_parts.append(np_val)
+            bypass_summary = "; ".join(bypass_parts) if bypass_parts else "None"
+
+            primary_listener = listeners[0] if listeners else (unregistered[0] if unregistered else None)
+            if primary_listener and target_host is None and unregistered:
+                target_host = "127.0.0.1"
+                target_port = primary_listener.get("port")
+
+            unreg_lines = [
+                f"{u['name']} (PID: {u['pid']}, Port: {u['port']}, Sig: {u['signature']})"
+                for u in unregistered
+            ]
 
             _suspicious_proxy_cache = {
                 "proxy_detected": proxy_detected,
@@ -1306,21 +1867,27 @@ class SuspiciousProxy:
                 "proxy_reason": reason,
                 "verdict": verdict,
                 "triggers": triggers,
-                "wininet_manual": wininet["manual"] or "Disabled",
-                "wininet_pac": wininet["pac"] or "None",
+                "wininet_manual": wininet_manual_safe or "Disabled",
+                "wininet_pac": wininet_pac_safe or "None",
                 "wininet_autodetect": wininet["autodetect"],
-                "winhttp_proxy": winhttp_display,
+                "winhttp_proxy": winhttp_disp_safe,
                 "env_proxy": env_summary,
+                "bypass_list": bypass_summary,
                 "portproxy_rules": portproxy_rules,
+                "unregistered_listeners": unreg_lines,
                 "target_host": target_host or "N/A",
                 "target_port": target_port if target_port is not None else "N/A",
                 "owner_process": (
-                    f"{listener_info.get('name')} (PID: {listener_info.get('pid')})"
-                    if listener_info else "N/A"
+                    ", ".join(f"{li.get('name')} (PID: {li.get('pid')})" for li in listeners)
+                    if listeners
+                    else (
+                        f"{primary_listener.get('name')} (PID: {primary_listener.get('pid')})"
+                        if primary_listener else "N/A"
+                    )
                 ),
-                "owner_path": (listener_info.get("path") or "N/A") if listener_info else "N/A",
-                "owner_signature": listener_info.get("signature", "N/A") if listener_info else "N/A",
-                "owner_signer": (listener_info.get("signer") or "N/A") if listener_info else "N/A",
+                "owner_path": (primary_listener.get("path") or "N/A") if primary_listener else "N/A",
+                "owner_signature": (primary_listener.get("signature", "N/A")) if primary_listener else "N/A",
+                "owner_signer": (primary_listener.get("signer") or "N/A") if primary_listener else "N/A",
             }
             return _suspicious_proxy_cache
 
@@ -1337,7 +1904,9 @@ class SuspiciousProxy:
                 "wininet_autodetect": False,
                 "winhttp_proxy": "Unknown",
                 "env_proxy": "Unknown",
+                "bypass_list": "Unknown",
                 "portproxy_rules": [],
+                "unregistered_listeners": [],
                 "target_host": "N/A",
                 "target_port": "N/A",
                 "owner_process": "N/A",
@@ -1438,20 +2007,27 @@ class SuspiciousProxy:
             f"  AutoDetect (WPAD): {result.get('wininet_autodetect')}\n"
             f"  WinHTTP Proxy: {result.get('winhttp_proxy')}\n"
             f"  Env Proxy: {result.get('env_proxy')}\n"
+            f"  Bypass / NO_PROXY: {result.get('bypass_list', 'None')}\n"
             f"  PortProxy Rules: {', '.join(portproxy) if portproxy else 'None'}"
         )
 
         report.append("–" * 50)
 
-        report.append(
-            "Listener & Process:\n"
-            f"  Target Host: {result.get('target_host')}\n"
-            f"  Target Port: {result.get('target_port')}\n"
-            f"  Owner Process: {result.get('owner_process')}\n"
-            f"  Owner Path: {result.get('owner_path')}\n"
-            f"  Owner Signature: {result.get('owner_signature')}\n"
-            f"  Owner Signer: {result.get('owner_signer')}"
-        )
+        unreg = result.get("unregistered_listeners") or []
+        listener_lines = [
+            "Listener & Process:",
+            f"  Target Host: {result.get('target_host')}",
+            f"  Target Port: {result.get('target_port')}",
+            f"  Owner Process: {result.get('owner_process')}",
+            f"  Owner Path: {result.get('owner_path')}",
+            f"  Owner Signature: {result.get('owner_signature')}",
+            f"  Owner Signer: {result.get('owner_signer')}",
+        ]
+        if unreg:
+            listener_lines.append("  Unregistered Listeners:")
+            for item in unreg:
+                listener_lines.append(f"    [!] {item}")
+        report.append("\n".join(listener_lines))
 
         if is_shadow_admin_profile():
             report.append("–" * 50)
@@ -1602,9 +2178,10 @@ class SensitivePaths:
 
             def _to_data_bits(raw_mask):
                 m = int(raw_mask) & 0xFFFFFFFF
-                bits = m & 0x00000007  # FILE_READ_DATA(0x1) | FILE_WRITE_DATA(0x2) | FILE_APPEND_DATA(0x4)
+                # FILE_READ_DATA(0x1) | FILE_WRITE_DATA(0x2) | FILE_APPEND_DATA(0x4) | WRITE_DAC(0x40000) | WRITE_OWNER(0x80000)
+                bits = m & 0x000C0007
                 if m & 0x10000000:     # GENERIC_ALL
-                    bits |= 0x00000007
+                    bits |= 0x000C0007
                 if m & 0x80000000:     # GENERIC_READ
                     bits |= 0x00000001
                 if m & 0x40000000:     # GENERIC_WRITE
@@ -1753,27 +2330,31 @@ class SensitivePaths:
         base_l = os.path.basename(path).lower()
         try:
             file_size = os.path.getsize(path)
-            with open(path, "rb") as fp:
-                head = fp.read(262144)
-                tail = b""
-                if file_size > 262144:
-                    fp.seek(max(0, file_size - 65536))
-                    tail = fp.read(65536)
-            sample = (head + b"\n" + tail).upper()
-            if b"PRIVATE KEY" in sample:
+            if file_size > 16 * 1024 * 1024:
                 return False
-            if (
-                base_l in cls._PUBLIC_CERT_BUNDLE_NAMES
-                or b"BEGIN CERTIFICATE" in sample
-                or b"BEGIN TRUSTED CERTIFICATE" in sample
-                or b"BEGIN X509 CERTIFICATE" in sample
-                or b"BEGIN PUBLIC KEY" in sample
-                or b"BEGIN RSA PUBLIC KEY" in sample
-            ):
-                return True
+            saw_public_marker = base_l in cls._PUBLIC_CERT_BUNDLE_NAMES
+            public_markers = (
+                b"BEGIN CERTIFICATE",
+                b"BEGIN TRUSTED CERTIFICATE",
+                b"BEGIN X509 CERTIFICATE",
+                b"BEGIN PUBLIC KEY",
+                b"BEGIN RSA PUBLIC KEY",
+            )
+            overlap = b""
+            with open(path, "rb") as fp:
+                while True:
+                    chunk = fp.read(262144)
+                    if not chunk:
+                        break
+                    window = (overlap + chunk).upper()
+                    if b"PRIVATE KEY" in window:
+                        return False
+                    if not saw_public_marker and any(mk in window for mk in public_markers):
+                        saw_public_marker = True
+                    overlap = chunk[-64:]
+            return saw_public_marker
         except (PermissionError, FileNotFoundError, OSError):
             return False
-        return False
 
     @classmethod
     def _is_temp_dir(cls, dir_norm, sys_drive=None):
@@ -2620,7 +3201,13 @@ class SuspiciousProcesses:
         return compiled
 
     _CMD_SECRET_RE = re.compile(
-        r"(?i)((?:--?|/)(?:password|passwd|pwd|pass|token|api[-_]?key|secret|auth)\s*(?:=|:|\s+)\s*|authorization:\s*bearer\s+)(?:\"[^\"]*\"|'[^']*'|\S+)"
+        r"(?i)"
+        r"((?:--?|/)(?:password|passwd|pwd|pass|pw|token|api[-_]?key|secret|auth|p)(?:\s*[=:]\s*|\s+)"
+        r"|(?:^|[\s;|&])(?:password|passwd|pwd|api[-_]?key|secret|access[-_]?token|auth[-_]?token)\s*=\s*"
+        r"|authorization:\s*(?:bearer|basic|token)\s+"
+        r"|(?:--user|-u)\s+[^\s:\"']+:"
+        r"|[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@\"']+:"
+        r")(?:\"[^\"]*\"|'[^']*'|[^\s@]+)"
     )
 
     @classmethod
@@ -4399,7 +4986,7 @@ class SuspiciousProcesses:
                     except Exception:
                         pass
 
-                    # --- Network correlation (per process) ---
+                    # --- Network & Clipboard correlation (per process) ---
                     try:
                         external_conns = sum(
                             1
@@ -4410,47 +4997,21 @@ class SuspiciousProcesses:
                                 and not self.is_private_ip(c.raddr.ip)
                             )
                         )
+                        is_legit_signed_app = (
+                            pname in legit_process
+                            and is_application_path
+                            and sig_status == "Valid"
+                        )
 
-                        if (
-                            external_conns > 3
-                            and not (
-                                pname in legit_process
-                                and is_application_path
-                                and sig_status == "Valid"
-                            )
-                        ):
+                        if external_conns > 3 and not is_legit_signed_app:
                             risk += 10
                             reasons.append(f"{external_conns} active external connections")
-
-                    except Exception:
-                        pass
-
-                    # --- Clipboard + Network correlation ---
-                    try:
-                        external_conns = sum(
-                            1
-                            for c in conns
-                            if (
-                                c.pid == proc.pid
-                                and c.raddr
-                                and not self.is_private_ip(c.raddr.ip)
-                            )
-                        )
 
                         recent_clipboard = any(
                             scan_now - e["timestamp"] < 30
                             for e in clipboard_events
                         )
-
-                        if (
-                            recent_clipboard
-                            and external_conns > 0
-                            and not (
-                                pname in legit_process
-                                and is_application_path
-                                and sig_status == "Valid"
-                            )
-                        ):
+                        if recent_clipboard and external_conns > 0 and not is_legit_signed_app:
                             risk += 10
                             reasons.append("Clipboard and network activity")
 
@@ -4614,15 +5175,9 @@ class SuspiciousProcesses:
                     risk = max(risk - 20, 0)
                     reasons.append("Special system process")
 
-                elif pname in known_system and pname not in lolbins and is_windows_path:
-                    try:
-                        exe_path = proc.exe()
-                    except (psutil.Error, OSError):
-                        exe_path = ""
-
-                    if self.is_microsoft_signed(exe_path):
-                        risk = max(risk - 20, 0)
-                        reasons.append("Windows system process")
+                elif is_verified_system:
+                    risk = max(risk - 20, 0)
+                    reasons.append("Windows system process")
 
                 risk = max(risk, 0)
 
@@ -5088,15 +5643,23 @@ class WebBrowserScanner:
             prefs = cls._read_json_safe(os.path.join(prof_path, "Preferences")) or {}
             sec_prefs = cls._read_json_safe(os.path.join(prof_path, "Secure Preferences")) or {}
 
-            # --- Extensions ---
+            # --- Extensions (deep-merge per extension across Preferences & Secure Preferences) ---
             ext_settings = {}
             for src in (prefs, sec_prefs):
                 es = (src.get("extensions") or {}).get("settings")
                 if isinstance(es, dict):
-                    ext_settings.update(es)
+                    for eid, emeta in es.items():
+                        if not isinstance(emeta, dict):
+                            continue
+                        merged = dict(ext_settings.get(eid) or {})
+                        merged.update(emeta)
+                        ext_settings[eid] = merged
 
             for ext_id, meta in ext_settings.items():
                 if not isinstance(meta, dict):
+                    continue
+                # Skip leftover stub records lacking state, path, and manifest
+                if "state" not in meta and not meta.get("path") and not isinstance(meta.get("manifest"), dict):
                     continue
                 # Skip disabled or built-in component extensions (location 5=COMPONENT, 10=EXTERNAL_COMPONENT)
                 location = meta.get("location")
@@ -5120,11 +5683,17 @@ class WebBrowserScanner:
                     else:
                         ext_abs_dir = os.path.join(prof_path, "Extensions", ext_rel_path)
 
-                if not manifest and ext_abs_dir:
-                    manifest = cls._read_json_safe(os.path.join(ext_abs_dir, "manifest.json")) or {}
+                safe_ext_dir = (
+                    ext_abs_dir
+                    if (ext_abs_dir and os.path.isdir(ext_abs_dir) and not cls._is_symlink_or_junction(ext_abs_dir))
+                    else None
+                )
+
+                if not manifest and safe_ext_dir:
+                    manifest = cls._read_json_safe(os.path.join(safe_ext_dir, "manifest.json")) or {}
 
                 raw_name = manifest.get("name") or ext_id
-                ext_name = cls._resolve_manifest_name(ext_abs_dir, raw_name) if ext_abs_dir else str(raw_name)
+                ext_name = cls._resolve_manifest_name(safe_ext_dir, raw_name) if safe_ext_dir else str(raw_name)
                 ext_label = ext_name[:32].rstrip(" (-") if ext_name else ext_id[:16]
 
                 # Unsigned / unpacked / sideloaded checks
@@ -5274,17 +5843,55 @@ class WebBrowserScanner:
             "privacy_notes": privacy_notes,
         }
 
-    @staticmethod
-    def _parse_firefox_prefs_file(file_path, max_bytes=4 * 1024 * 1024):
+    @classmethod
+    def _parse_firefox_prefs_file(cls, file_path, max_bytes=4 * 1024 * 1024):
         prefs = {}
         try:
-            if not os.path.isfile(file_path) or os.path.getsize(file_path) > max_bytes:
+            if (
+                not os.path.isfile(file_path)
+                or cls._is_symlink_or_junction(file_path)
+                or os.path.getsize(file_path) > max_bytes
+            ):
                 return prefs
             with open(file_path, "r", encoding="utf-8", errors="replace") as fp:
                 content = fp.read()
-            cleaned = re.sub(r"/\*.*?\*/", "", content, flags=re.DOTALL)
+            # Linear O(n) quote-aware comment stripper so '/*' inside URL glob strings never corrupts prefs
+            out = []
+            i = 0
+            n = len(content)
+            in_str = False
+            while i < n:
+                ch = content[i]
+                if in_str:
+                    out.append(ch)
+                    if ch == "\\" and i + 1 < n:
+                        out.append(content[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_str = False
+                    i += 1
+                elif ch == '"':
+                    in_str = True
+                    out.append(ch)
+                    i += 1
+                elif ch == "/" and i + 1 < n and content[i + 1] == "*":
+                    end = content.find("*/", i + 2)
+                    if end == -1:
+                        break
+                    i = end + 2
+                elif ch == "/" and i + 1 < n and content[i + 1] == "/":
+                    nl = content.find("\n", i + 2)
+                    if nl == -1:
+                        break
+                    out.append("\n")
+                    i = nl + 1
+                else:
+                    out.append(ch)
+                    i += 1
+            cleaned = "".join(out)
             for match in re.finditer(
-                r'(?m)^\s*user_pref\(\s*"([^"]+)"\s*,\s*(true|false|-?\d+|"[^"]*")\s*\)',
+                r'(?m)^\s*user_pref\(\s*"([^"]+)"\s*,\s*(true|false|-?\d+|"(?:[^"\\]|\\.)*")\s*\)',
                 cleaned,
             ):
                 key, raw_val = match.group(1), match.group(2)

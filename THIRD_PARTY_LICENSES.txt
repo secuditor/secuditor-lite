@@ -3,80 +3,107 @@
 ============================================================
 
 This software distribution includes third-party open-source
-components and graphical assets licensed under their respective
-licenses. All rights to these components remain with their
-original authors.
+components, runtime dependencies, and graphical assets
+licensed under their respective licenses. All rights to
+these components remain with their original authors.
 
 ------------------------------------------------------------
 Python
 ------------------------------------------------------------
-Python Software Foundation License Version 2  
-Copyright © 2001-2025 Python Software Foundation.  
+Python Software Foundation License Version 2
+Copyright (c) 2001-2026 Python Software Foundation.
 Source: https://docs.python.org/license.html
 
 ------------------------------------------------------------
-pywin32 (pythoncom, win32api, win32net, etc.)
+pywin32 (pythoncom, win32api, win32com, win32net, win32security, ntsecuritycon)
 ------------------------------------------------------------
-MIT License
-Copyright (c) 1996-2025 Mark Hammond
+Python Software Foundation License (PSF) / BSD-style License
+Copyright (c) 1994-2008 Mark Hammond, Greg Stein, and contributors.
 Source: https://github.com/mhammond/pywin32/
 
 ------------------------------------------------------------
 Requests
 ------------------------------------------------------------
 Apache License 2.0
-Copyright (c) Kenneth Reitz and contributors
+Copyright (c) Kenneth Reitz and contributors.
 Source: https://github.com/psf/requests/
 
 ------------------------------------------------------------
 psutil
 ------------------------------------------------------------
 BSD 3-Clause License
-Copyright (c) 2009 Jay Loden,
-              Dave Daeschler,
-              Giampaolo Rodola
+Copyright (c) 2009 Jay Loden, Dave Daeschler, Giampaolo Rodola.
 Source: https://github.com/giampaolo/psutil/
 
 ------------------------------------------------------------
 cryptography
 ------------------------------------------------------------
-Apache License 2.0 (with some components under BSD License)
-Copyright (c) The cryptography developers
+Dual-licensed under Apache License 2.0 OR BSD 3-Clause License
+Copyright (c) Individual contributors.
 Source: https://github.com/pyca/cryptography/
 
 ------------------------------------------------------------
-urllib3
+cffi (transitive dependency of cryptography)
 ------------------------------------------------------------
 MIT License
-Copyright (c) 2008-2025 Andrey Petrov and contributors.
+Copyright (c) Armin Rigo, Maciej Fijalkowski, and contributors.
+Source: https://github.com/python-cffi/cffi/
+
+------------------------------------------------------------
+pycparser (transitive dependency of cffi)
+------------------------------------------------------------
+BSD 3-Clause License
+Copyright (c) 2008-2022 Eli Bendersky.
+Source: https://github.com/eliben/pycparser/
+
+------------------------------------------------------------
+OpenSSL (bundled with Python & cryptography)
+------------------------------------------------------------
+Apache License 2.0
+Copyright (c) 1998-2026 The OpenSSL Project Authors.
+Source: https://www.openssl.org/source/license.html
+
+------------------------------------------------------------
+urllib3 (transitive dependency of Requests)
+------------------------------------------------------------
+MIT License
+Copyright (c) 2008-2026 Andrey Petrov and contributors.
 Source: https://github.com/urllib3/urllib3/
 
 ------------------------------------------------------------
 certifi
 ------------------------------------------------------------
-Mozilla Public License 2.0
-Copyright (c) 2017-2025 Kenneth Reitz and contributors.
+Mozilla Public License 2.0 (MPL-2.0)
+Copyright (c) 2017-2026 Kenneth Reitz and contributors.
 Source: https://github.com/certifi/python-certifi/
 
 ------------------------------------------------------------
-charset-normalizer
+charset-normalizer (transitive dependency of Requests)
 ------------------------------------------------------------
 MIT License
-Copyright (c) 2019-2025 Ousret and contributors.
+Copyright (c) 2019-2026 Ousret and contributors.
 Source: https://github.com/jawah/charset_normalizer/
 
 ------------------------------------------------------------
-idna
+idna (transitive dependency of Requests)
 ------------------------------------------------------------
 BSD 3-Clause License
-Copyright (c) 2013-2025 Kim Davies and contributors.
+Copyright (c) 2013-2026 Kim Davies and contributors.
 Source: https://github.com/kjd/idna/
 
 ------------------------------------------------------------
 Tcl/Tk (via Tkinter)
 ------------------------------------------------------------
-BSD-style License
+Tcl/Tk License (BSD-style)
 Source: https://www.tcl.tk/software/tcltk/license.html
+
+------------------------------------------------------------
+PyInstaller Bootloader (standalone Windows binary builds)
+------------------------------------------------------------
+GNU General Public License v2.0 or later with PyInstaller
+Bootloader Exception
+Copyright (c) 2010-2026 PyInstaller Development Team.
+Source: https://github.com/pyinstaller/pyinstaller/
 
 ------------------------------------------------------------
 Freepik Icons

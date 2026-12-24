@@ -100,7 +100,7 @@ def clear_audit_caches():
 # ===== SHARED HELPERS =====
 
 # --- Scan related hardware devices ---
-def _run(cmd):
+def _run(cmd, timeout=20):
     try:
         if isinstance(cmd, (list, tuple)) and cmd:
             cmd = [_system_exe(str(cmd[0])), *cmd[1:]]
@@ -108,6 +108,7 @@ def _run(cmd):
             cmd,
             stderr=subprocess.DEVNULL,
             text=True,
+            timeout=timeout,
             env=_safe_subproc_env(),
             creationflags=_CREATE_NO_WINDOW,
             startupinfo=_STARTUPINFO,
@@ -128,7 +129,7 @@ def is_valid_ip(ip):
 def is_admin():
     try:
         return ctypes.windll.shell32.IsUserAnAdmin()
-    except:
+    except Exception:
         return False
 
 def _get_cim_value(class_name, property_name):
@@ -662,6 +663,7 @@ def get_domain_settings():
             ],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=15,
             env=_safe_subproc_env(),
             startupinfo=startupinfo,
             creationflags=subprocess.CREATE_NO_WINDOW
@@ -768,9 +770,6 @@ def get_domain_settings():
 
         elif "RUNNING" in output:
             status = "Running"
-
-        elif "DISABLED" in output:
-            status = "Disabled"
 
         else:
             status = "Unknown"
@@ -927,6 +926,7 @@ class HardwareReport:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=25,
                 env=_safe_subproc_env(),
                 creationflags=_CREATE_NO_WINDOW,
                 startupinfo=_STARTUPINFO,
@@ -993,16 +993,7 @@ class HardwareReport:
                     "Description": a.get("InterfaceDescription"),
                     "MAC": a.get("MacAddress"),
                     "Status": a.get("Status"),
-                    "IPs": []
                 })
-            # IP addresses
-            ps2 = "Get-NetIPAddress | Select-Object InterfaceAlias,IPAddress,AddressFamily | ConvertTo-Json -Depth 2"
-            ip_data = self._run_ps(ps2)
-            for ipinfo in ip_data:
-                alias = ipinfo.get("InterfaceAlias")
-                for a in adapters:
-                    if a.get("Name") == alias:
-                        a["IPs"].append(ipinfo.get("IPAddress"))
         except Exception:
             pass
         return adapters
@@ -1377,15 +1368,16 @@ class SharedFolders:
                 GENERIC_READ = 0x80000000
 
                 def _expand_file_mask(m):
+                    m = int(m) & 0xFFFFFFFF
                     if m & GENERIC_ALL:
-                        m |= con.FILE_ALL_ACCESS | GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE
+                        m |= con.FILE_ALL_ACCESS
                     if m & GENERIC_READ:
                         m |= con.FILE_GENERIC_READ
                     if m & GENERIC_WRITE:
                         m |= con.FILE_GENERIC_WRITE
                     if m & GENERIC_EXECUTE:
                         m |= con.FILE_GENERIC_EXECUTE
-                    return m
+                    return m & ~0xF0000000
 
                 for i in range(dacl.GetAceCount()):
                     try:
@@ -1413,32 +1405,22 @@ class SharedFolders:
                     if sid_str == "S-1-5-18":
                         continue
 
-                    # Check for Everyone (S-1-1-0) / Anonymous Logon (S-1-5-7) unless all allowed rights were denied earlier
+                    # Compute effective non-denied rights before flagging or rendering
                     effective_mask = _expand_file_mask(access_mask) & ~denied_masks.get(sid_str, 0)
-                    if sid_str in ("S-1-1-0", "S-1-5-7") and effective_mask:
+                    if not effective_mask:
+                        continue
+                    if sid_str in ("S-1-1-0", "S-1-5-7"):
                         everyone_detected = True
 
                     rights = []
-                    if (
-                        (access_mask & con.FILE_ALL_ACCESS) == con.FILE_ALL_ACCESS
-                        or bool(access_mask & GENERIC_ALL)
-                    ):
+                    if (effective_mask & con.FILE_ALL_ACCESS) == con.FILE_ALL_ACCESS:
                         rights = ["Full Control"]
                     else:
-                        if (
-                            (access_mask & con.FILE_GENERIC_READ) == con.FILE_GENERIC_READ
-                            or bool(access_mask & GENERIC_READ)
-                        ):
+                        if (effective_mask & con.FILE_GENERIC_READ) == con.FILE_GENERIC_READ:
                             rights.append("Read")
-                        if (
-                            (access_mask & con.FILE_GENERIC_WRITE) == con.FILE_GENERIC_WRITE
-                            or bool(access_mask & GENERIC_WRITE)
-                        ):
+                        if (effective_mask & con.FILE_GENERIC_WRITE) == con.FILE_GENERIC_WRITE:
                             rights.append("Write")
-                        if (
-                            (access_mask & con.FILE_GENERIC_EXECUTE) == con.FILE_GENERIC_EXECUTE
-                            or bool(access_mask & GENERIC_EXECUTE)
-                        ):
+                        if (effective_mask & con.FILE_GENERIC_EXECUTE) == con.FILE_GENERIC_EXECUTE:
                             rights.append("Execute")
 
                     perms.append(f"{account}: {', '.join(rights) if rights else 'Special Permissions'}")
@@ -1679,18 +1661,35 @@ class GatewayDiscovery:
             return None
 
     def ping_device(self, ip):
-        """Ping IPv4 or IPv6 device."""
+        """Ping IPv4 or IPv6 device (validating target IP to prevent argument injection)."""
         try:
+            ip_clean = str(ip or "").strip()
+            ip_base = ip_clean.split("%", 1)[0]
+            if not ip_clean or ip_clean.startswith("-") or not is_valid_ip(ip_base):
+                return "Ping failed: invalid target IP"
+            if "%" in ip_clean:
+                zone = ip_clean.split("%", 1)[1]
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", zone):
+                    return "Ping failed: invalid IPv6 zone"
+
             system = platform.system().lower()
 
-            if ":" in ip:  # IPv6
+            if ":" in ip_base:  # IPv6
                 param = "-n" if system == "windows" else "-c"
-                cmd = [_system_exe("ping"), "-6", param, "1", ip]
+                cmd = [_system_exe("ping"), "-6", param, "1", ip_clean]
             else:  # IPv4
                 param = "-n" if system == "windows" else "-c"
-                cmd = [_system_exe("ping"), param, "1", ip]
+                cmd = [_system_exe("ping"), param, "1", ip_clean]
 
-            result = subprocess.run(cmd, capture_output=True, text=True, env=_safe_subproc_env(), creationflags=_CREATE_NO_WINDOW, startupinfo=_STARTUPINFO)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=8,
+                env=_safe_subproc_env(),
+                creationflags=_CREATE_NO_WINDOW,
+                startupinfo=_STARTUPINFO,
+            )
             output = result.stdout.strip()
 
             for line in output.splitlines():
@@ -1768,7 +1767,8 @@ class GatewayDiscovery:
         global single_check
 
         ip_key = str(ip or "").strip()
-        if not ip_key:
+        ip_base = ip_key.split("%", 1)[0]
+        if not ip_key or not is_valid_ip(ip_base):
             return "Unable to scan"
 
         # Return cached result
@@ -1800,17 +1800,20 @@ class GatewayDiscovery:
 
         def check_port(port):
             try:
-                with socket.create_connection((ip, port), timeout=0.7):
+                with socket.create_connection((ip_key, port), timeout=0.7):
                     return port
             except (socket.timeout, ConnectionRefusedError, OSError):
                 return None
 
-        def check_http_redirect(ip):
+        def check_http_redirect(target_ip):
             """Check whether HTTP redirects to HTTPS."""
             try:
+                clean_target = str(target_ip or "").strip().split("%", 1)[0]
+                if not is_valid_ip(clean_target):
+                    return False
                 with requests.Session() as session:
                     session.trust_env = False
-                    host_fmt = f"[{ip}]" if ":" in str(ip) else ip
+                    host_fmt = f"[{clean_target}]" if ":" in clean_target else clean_target
 
                     response = session.get(
                         f"http://{host_fmt}/",
@@ -2280,15 +2283,18 @@ class GatewayDiscovery:
         return f"{vendor} ({device_type})"
 
     def check_http_access(self, ip):
-        """Check HTTP/HTTPS for IPv4 or IPv6."""
+        """Check HTTP/HTTPS for IPv4 or IPv6 (validating IP literal before URL construction)."""
+        ip_clean = str(ip or "").strip().split("%", 1)[0]
+        if not is_valid_ip(ip_clean):
+            return "No web interface detected"
         with requests.Session() as session:
             session.trust_env = False
             for scheme in ["http", "https"]:
                 try:
-                    if ":" in ip:  # IPv6
-                        url = f"{scheme}://[{ip}]"
+                    if ":" in ip_clean:  # IPv6
+                        url = f"{scheme}://[{ip_clean}]"
                     else:
-                        url = f"{scheme}://{ip}"
+                        url = f"{scheme}://{ip_clean}"
 
                     with session.get(
                         url,
@@ -2351,12 +2357,9 @@ class GatewayDiscovery:
             return _nat_cache
 
     def get_external_ip(self):
-        """Discover external/public IP (strictly validating HTTP 200 + IP literal)."""
+        """Discover external/public IP via Secuditor Worker (/net-info) with api.ipify.org fallback."""
         try:
-            resp = requests.get("https://api.ipify.org", timeout=5)
-            if resp.status_code != 200:
-                return "Unavailable"
-            candidate = resp.text.strip()
+            candidate = NetStatus.get_public_ip(timeout=5)
             return candidate if is_valid_ip(candidate) else "Unavailable"
         except Exception:
             return "Unavailable"
@@ -3227,7 +3230,10 @@ class SecuritySettings:
 
             any_proto = (not proto) or any(x.lower() in ("*", "any") for x in proto)
             any_lport = (not lport) or any(x.lower() in ("*", "any") for x in lport)
-            any_app = (not app) and (not svc) and (not pkg)
+            has_app = bool(app) and app.lower() not in ("*", "any")
+            has_svc = bool(svc) and svc.lower() not in ("*", "any")
+            has_pkg = bool(pkg) and pkg.lower() not in ("*", "any")
+            any_app = (not has_app) and (not has_svc) and (not has_pkg)
 
             rule_name = (fields.get("Name") or [val_name])[0].strip() or val_name
             if rule_name.startswith("@") and val_name and not val_name.startswith("{"):
@@ -3255,30 +3261,37 @@ class SecuritySettings:
                         finding = ("Wide Port Range", f"{rule_name} [Ports {wide_range} | {prof_str}]")
 
             # 2. LOLBin Inbound Allow from Any Remote IP
-            if finding is None and app:
+            if finding is None and has_app:
                 base = app.lower().rsplit("\\", 1)[-1]
                 if base in cls._FW_RISKY_LOLBINS:
                     port_desc = ",".join(lport[:4]) if lport else "Any Port"
                     finding = ("LOLBin Inbound", f"{rule_name} [{base} ({port_desc}) | {prof_str}]")
 
             # 3. High-Risk Admin / DB Ports Exposed on Public Profile to Any Remote IP
-            if finding is None and "Public" in active_profs and lport:
+            if finding is None and "Public" in active_profs:
                 matched_ports = set()
-                for lp in lport:
-                    if lp.isdigit():
-                        pnum = int(lp)
-                        if pnum in cls._FW_HIGH_RISK_PUBLIC_PORTS:
-                            matched_ports.add(pnum)
-                    elif "-" in lp:
-                        a, b = lp.split("-", 1)
-                        if a.isdigit() and b.isdigit():
-                            lo, hi = int(a), int(b)
-                            for rp in cls._FW_HIGH_RISK_PUBLIC_PORTS:
-                                if lo <= rp <= hi:
-                                    matched_ports.add(rp)
-                if matched_ports:
-                    ports_str = ",".join(str(p) for p in sorted(matched_ports)[:5])
-                    finding = ("Public Risky Port", f"{rule_name} [Port {ports_str} | Public]")
+                if any_lport and (any_proto or any(x in ("6", "17") for x in proto)):
+                    finding = ("Public Risky Port", f"{rule_name} [All Ports | Public]")
+                elif lport:
+                    for lp in lport:
+                        lp_low = lp.lower()
+                        if lp_low == "rpc-epmap":
+                            if 135 in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                                matched_ports.add(135)
+                        elif lp.isdigit():
+                            pnum = int(lp)
+                            if pnum in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                                matched_ports.add(pnum)
+                        elif "-" in lp:
+                            a, b = lp.split("-", 1)
+                            if a.isdigit() and b.isdigit():
+                                lo, hi = int(a), int(b)
+                                for rp in cls._FW_HIGH_RISK_PUBLIC_PORTS:
+                                    if lo <= rp <= hi:
+                                        matched_ports.add(rp)
+                    if matched_ports:
+                        ports_str = ",".join(str(p) for p in sorted(matched_ports)[:5])
+                        finding = ("Public Risky Port", f"{rule_name} [Port {ports_str} | Public]")
 
             if finding is not None and finding not in seen:
                 seen.add(finding)
@@ -3310,12 +3323,16 @@ class SecuritySettings:
             }
 
             enabled_profiles = set()
+            rule_eval_profiles = set()
+            local_merge_profiles = set()
             findings = []
 
             with winreg.ConnectRegistry(None, winreg.HKEY_LOCAL_MACHINE) as hklm:
                 for prof_name, subkey in profile_keys.items():
                     enabled = None
                     default_in = None
+                    block_all_inbound = None
+                    allow_local_merge = None
                     for base_path in (gpo_base, loc_base):
                         key_path = f"{base_path}\\{subkey}"
                         try:
@@ -3332,37 +3349,61 @@ class SecuritySettings:
                                         default_in = int(v)
                                     except (FileNotFoundError, TypeError, ValueError):
                                         pass
+                                if block_all_inbound is None:
+                                    try:
+                                        v, _ = winreg.QueryValueEx(key, "DoNotAllowExceptions")
+                                        block_all_inbound = bool(int(v))
+                                    except (FileNotFoundError, TypeError, ValueError):
+                                        pass
+                                if base_path == gpo_base and allow_local_merge is None:
+                                    try:
+                                        v, _ = winreg.QueryValueEx(key, "AllowLocalPolicyMerge")
+                                        allow_local_merge = bool(int(v))
+                                    except (FileNotFoundError, TypeError, ValueError):
+                                        pass
                         except OSError:
                             continue
 
                     is_on = True if enabled is None else enabled
                     if is_on:
                         enabled_profiles.add(prof_name)
-                        if default_in == 0:
-                            findings.append(
-                                ("Default Inbound", f"{prof_name} profile allows all inbound traffic by default")
-                            )
+                        if not block_all_inbound:
+                            rule_eval_profiles.add(prof_name)
+                            if allow_local_merge is not False:
+                                local_merge_profiles.add(prof_name)
+                            if default_in == 0:
+                                findings.append(
+                                    ("Default Inbound", f"{prof_name} profile allows all inbound traffic by default")
+                                )
 
                 if not enabled_profiles:
                     return []
 
-                rule_entries = []
-                for rules_path in (f"{gpo_base}\\FirewallRules", f"{loc_base}\\FirewallRules"):
-                    try:
-                        with winreg.OpenKey(hklm, rules_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as rk:
-                            idx = 0
-                            while True:
-                                try:
-                                    vname, vval, _ = winreg.EnumValue(rk, idx)
-                                    idx += 1
-                                    if isinstance(vval, str):
-                                        rule_entries.append((vname, vval))
-                                except OSError:
-                                    break
-                    except OSError:
-                        continue
+                if rule_eval_profiles:
+                    gpo_entries = []
+                    loc_entries = []
+                    for rules_path, target_list in (
+                        (f"{gpo_base}\\FirewallRules", gpo_entries),
+                        (f"{loc_base}\\FirewallRules", loc_entries),
+                    ):
+                        try:
+                            with winreg.OpenKey(hklm, rules_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as rk:
+                                idx = 0
+                                while True:
+                                    try:
+                                        vname, vval, _ = winreg.EnumValue(rk, idx)
+                                        idx += 1
+                                        if isinstance(vval, str):
+                                            target_list.append((vname, vval))
+                                    except OSError:
+                                        break
+                        except OSError:
+                            continue
 
-            findings.extend(cls._parse_firewall_rule_findings(rule_entries, enabled_profiles))
+                    if gpo_entries:
+                        findings.extend(cls._parse_firewall_rule_findings(gpo_entries, rule_eval_profiles))
+                    if loc_entries and local_merge_profiles:
+                        findings.extend(cls._parse_firewall_rule_findings(loc_entries, local_merge_profiles))
             return findings
         except Exception:
             return []
@@ -3622,7 +3663,7 @@ class SecuritySettings:
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,IsTamperProtected | ConvertTo-Json -Compress",
+                    "Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled | ConvertTo-Json -Compress",
                 ],
                 shell=False, text=True, encoding="utf-8", errors="replace",
                 timeout=10,
@@ -4075,7 +4116,8 @@ class SecuritySettings:
                 broad_path_exact = {
                     "*", "c:", "c:\\", "d:", "d:\\", "e:", "e:\\",
                     "c:\\users", "c:\\programdata", "c:\\windows", "c:\\temp",
-                    "%temp%", "%tmp%", "%appdata%", "%localappdata%", "%userprofile%", "%systemdrive%",
+                    "%temp%", "%tmp%", "%appdata%", "%localappdata%", "%userprofile%",
+                    "%systemdrive%", "%windir%", "%systemroot%", "%programdata%", "%public%",
                 }
                 broad_path_markers = ("\\appdata", "\\temp", "\\downloads", "\\desktop", "\\users\\public")
                 risky_exts = {
@@ -4097,12 +4139,15 @@ class SecuritySettings:
                     ):
                         risky_hits.append(p)
                 for e in sorted(excl_exts):
-                    e_clean = e.lower().lstrip("*.")
-                    if e_clean in risky_exts:
+                    e_raw = e.strip().lower()
+                    e_clean = e_raw.lstrip("*.")
+                    if e_raw in ("*", ".*", "*.*") or not e_clean:
+                        risky_hits.append(e_raw or "*")
+                    elif e_clean in risky_exts:
                         risky_hits.append(f".{e_clean}")
                 for pr in sorted(excl_procs):
-                    pr_base = os.path.basename(pr).lower()
-                    if pr_base in risky_procs:
+                    pr_base = os.path.basename(pr).strip().lower()
+                    if pr_base in ("*", "*.*", "*.exe") or pr_base in risky_procs:
                         risky_hits.append(pr_base)
 
                 total_excl = len(excl_paths) + len(excl_exts) + len(excl_procs)
@@ -4236,23 +4281,30 @@ class SecuritySettings:
         except Exception:
             result["Core Isolation"] = "Unknown"
 
-        # --- Macro Security ---
+        # --- Macro Security (Word, Excel, PowerPoint, Access across Office 16.0 & 15.0) ---
         try:
             def get_macro_security_summary():
                 results = []
+                office_apps = ("Word", "Excel", "PowerPoint", "Access")
+                office_vers = ("16.0", "15.0")
 
-                # Check Group Policy precedence before user Office settings
-                macro_paths = (
-                    (winreg.HKEY_CURRENT_USER, r"Software\Policies\Microsoft\Office\16.0\Word\Security"),
-                    (winreg.HKEY_LOCAL_MACHINE, r"Software\Policies\Microsoft\Office\16.0\Word\Security"),
-                    (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Office\16.0\Word\Security"),
-                )
-
-                raw_macro_value = None
-                for root, path in macro_paths:
-                    raw_macro_value = _read_reg_value(root, path, "VBAWarnings")
-                    if raw_macro_value is not None:
-                        break
+                # Collect effective VBAWarnings per app (GPO HKCU/HKLM precedence before user settings)
+                found_vals = []
+                for ver in office_vers:
+                    for app_name in office_apps:
+                        app_paths = (
+                            (winreg.HKEY_CURRENT_USER, rf"Software\Policies\Microsoft\Office\{ver}\{app_name}\Security"),
+                            (winreg.HKEY_LOCAL_MACHINE, rf"Software\Policies\Microsoft\Office\{ver}\{app_name}\Security"),
+                            (winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\Office\{ver}\{app_name}\Security"),
+                        )
+                        for root, path in app_paths:
+                            val = _read_reg_value(root, path, "VBAWarnings")
+                            if val is not None:
+                                try:
+                                    found_vals.append((int(str(val).strip()), app_name, val))
+                                except (TypeError, ValueError):
+                                    found_vals.append((None, app_name, val))
+                                break
 
                 def _is_office_installed():
                     office_keys = (
@@ -4274,32 +4326,28 @@ class SecuritySettings:
                             continue
                     return False
 
-                if raw_macro_value is None:
+                if not found_vals:
                     if not _is_office_installed():
                         macro_status = "N/A (Office Not Installed)"
                     else:
                         macro_status = "Default (System controlled)"
                 else:
-                    try:
-                        macro_value = int(str(raw_macro_value).strip())
-                    except (TypeError, ValueError):
-                        macro_value = raw_macro_value
-
-                    # Microsoft Office VBAWarnings values:
-                    # 4 = Disable all macros without notification (most secure)
-                    # 3 = Disable all macros except digitally signed macros
-                    # 2 = Disable all macros with notification
-                    # 1 = Enable all macros (unsafe)
-                    if macro_value == 4:
-                        macro_status = "Disabled (No macros)"
-                    elif macro_value == 3:
-                        macro_status = "Disabled (Except digitally signed)"
-                    elif macro_value == 2:
-                        macro_status = "Disabled (With notification)"
-                    elif macro_value == 1:
-                        macro_status = "Enabled (All macros allowed - Unsafe)"
+                    # Evaluate the weakest (lowest numeric VBAWarnings) policy across installed Office apps
+                    numeric_vals = [item for item in found_vals if item[0] in (1, 2, 3, 4)]
+                    if numeric_vals:
+                        weakest_num = min(item[0] for item in numeric_vals)
+                        weak_apps = sorted({item[1] for item in numeric_vals if item[0] == weakest_num})
+                        if weakest_num == 4:
+                            macro_status = "Disabled (No macros)"
+                        elif weakest_num == 3:
+                            macro_status = "Disabled (Except digitally signed)"
+                        elif weakest_num == 2:
+                            macro_status = "Disabled (With notification)"
+                        else:
+                            apps_note = f" [{', '.join(weak_apps)}]" if weak_apps else ""
+                            macro_status = f"Enabled (All macros allowed - Unsafe){apps_note}"
                     else:
-                        macro_status = f"Unknown ({raw_macro_value})"
+                        macro_status = f"Unknown ({found_vals[0][2]})"
 
                 results.append(macro_status)
                 return results
@@ -4307,13 +4355,13 @@ class SecuritySettings:
             result["Office Macro Policy"] = get_macro_security_summary()
 
         except Exception:
-            result["Office Macro Policy"] = "Unknown"
+            result["Office Macro Policy"] = ["Unknown"]
             
         # --- PowerShell Scripts ---
         try:
             output = subprocess.check_output(
                 [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", "Get-ExecutionPolicy"],
-                shell=False, text=True, stderr=subprocess.DEVNULL,
+                shell=False, text=True, stderr=subprocess.DEVNULL, timeout=15,
                 env=_safe_subproc_env(), creationflags=_CREATE_NO_WINDOW, startupinfo=_STARTUPINFO
             ).strip()
 
@@ -4641,8 +4689,6 @@ class SecuritySettings:
                 )
             if setting_key == "Defender Exclusions":
                 return st_l == "high risk"
-            if setting_key == "Defender Protection":
-                return st_l in ("disabled", "degraded", "off", "inactive", "weak")
             if setting_key == "PowerShell Scripts":
                 return st_l in ("unrestricted", "bypass")
             if setting_key == "PowerShell Hardening":
@@ -5644,7 +5690,7 @@ class RemoteAccessSettings:
                 )
                 output = subprocess.check_output(
                     [_system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps_smb1],
-                    shell=False, text=True, encoding="utf-8",
+                    shell=False, text=True, encoding="utf-8", timeout=20,
                     env=_safe_subproc_env(), creationflags=_CREATE_NO_WINDOW, startupinfo=_STARTUPINFO
                 ).strip()
 
@@ -5977,7 +6023,7 @@ class RemoteAccessSettings:
 
             if not spooler_qc and not spooler_query:
                 result["RPC Print Spooler"] = "Unknown"
-            elif "DISABLED" in spooler_qc or "STOPPED" in spooler_query or "1060" in spooler_qc:
+            elif "DISABLED" in spooler_qc or "STOPPED" in spooler_query:
                 result["RPC Print Spooler"] = "Disabled"
             else:
                 # Check GPO disabling remote RPC endpoint (RegisterSpoolerRemoteRpcEndPoint == 2)
@@ -7126,6 +7172,16 @@ class PasswordPolicy:
                     result["Verdict"] = "Moderate"
                 else:
                     result["Verdict"] = "Unknown"
+        elif is_cloud_account:
+            # Cloud-backed Entra ID / Microsoft Accounts enforce credentials externally; evaluate concrete local signals
+            if hello_active and lockout == "Yes":
+                result["Verdict"] = "Strong"
+            elif hello_active or (min_length is not None and min_length >= 8 and lockout == "Yes"):
+                result["Verdict"] = "Moderate"
+            elif min_length is not None and 0 <= min_length < 8 and not hello_active:
+                result["Verdict"] = "Weak"
+            else:
+                result["Verdict"] = "Unknown"
         else:
             result["Verdict"] = "Unknown"
 
@@ -7266,7 +7322,7 @@ class PasswordPolicy:
 class CredentialIntegrity:
 
     # --- Credential Security Check ---
-    def run_hidden_command(self, cmd_list, env=None):
+    def run_hidden_command(self, cmd_list, env=None, timeout=20):
         """
         Run a command completely hidden (no CMD/PowerShell window flashes)
         Returns the command output as a string
@@ -7277,6 +7333,7 @@ class CredentialIntegrity:
                 resolved_cmd,
                 capture_output=True,
                 text=True,
+                timeout=timeout,
                 env=_safe_subproc_env(env),
                 creationflags=_CREATE_NO_WINDOW,
                 startupinfo=_STARTUPINFO
@@ -7328,10 +7385,22 @@ class CredentialIntegrity:
                 if dacl is None:
                     status = "Accessible ⚠️"
                 else:
-                    denied_sids = set()
+                    denied_masks = {}
                     has_system = False
                     overly_permissive = False
                     unexpected_principals = False
+
+                    def _expand_hive_mask(raw_m):
+                        m = int(raw_m) & 0xFFFFFFFF
+                        if m & 0x10000000:  # GENERIC_ALL
+                            m |= con.FILE_ALL_ACCESS
+                        if m & 0x80000000:  # GENERIC_READ
+                            m |= con.FILE_GENERIC_READ
+                        if m & 0x40000000:  # GENERIC_WRITE
+                            m |= con.FILE_GENERIC_WRITE
+                        if m & 0x20000000:  # GENERIC_EXECUTE
+                            m |= con.FILE_GENERIC_EXECUTE
+                        return m & ~0xF0000000
 
                     for i in range(dacl.GetAceCount()):
                         try:
@@ -7339,17 +7408,19 @@ class CredentialIntegrity:
                             ace_type, ace_flags = ace[0]
                             if ace_flags & inherit_only_flag:
                                 continue
+                            ace_mask = _expand_hive_mask(ace[1])
                             sid = ace[4] if (ace_type in object_types and len(ace) >= 5) else ace[2]
                             sid_str = win32security.ConvertSidToStringSid(sid)
                         except (TypeError, IndexError, win32security.error):
                             continue
 
                         if ace_type in deny_types:
-                            denied_sids.add(sid_str)
+                            denied_masks[sid_str] = denied_masks.get(sid_str, 0) | ace_mask
                             continue
                         if ace_type not in allow_types:
                             continue
-                        if sid_str in denied_sids:
+                        effective_mask = ace_mask & ~denied_masks.get(sid_str, 0)
+                        if not effective_mask:
                             continue
 
                         if sid_str == "S-1-5-18":
@@ -8035,12 +8106,38 @@ class WindowsEvents:
             event_ids = list(counts.keys())
             chunk_size = 15
             capped = False
+            capped_eids = set()
             timed_out_chunks = 0
+            failed_chunks = 0
             completed_chunks = 0
 
-            for start in range(0, len(event_ids), chunk_size):
-                chunk = event_ids[start: start + chunk_size]
-                cond = " or ".join(f"EventID={eid}" for eid in chunk)
+            # Isolate high-volume Security logon IDs into their own batch so they cannot starve rare critical alerts
+            high_vol_sec = {4624, 4634, 4672, 4648}
+            if log_name.lower() == "security":
+                hi_ids = [eid for eid in event_ids if eid in high_vol_sec]
+                lo_ids = [eid for eid in event_ids if eid not in high_vol_sec]
+                batches = ([hi_ids] if hi_ids else []) + [
+                    lo_ids[s: s + chunk_size] for s in range(0, len(lo_ids), chunk_size)
+                ]
+            else:
+                batches = [event_ids[s: s + chunk_size] for s in range(0, len(event_ids), chunk_size)]
+
+            # Disambiguate colliding System EventIDs by Provider/@Name
+            sys_provider_map = {
+                1: "Microsoft-Windows-Power-Troubleshooter",
+                19: "Microsoft-Windows-WindowsUpdateClient",
+                37: "Microsoft-Windows-Time-Service",
+            } if log_name.lower() == "system" else {}
+
+            for chunk in batches:
+                terms = []
+                for eid in chunk:
+                    prov = sys_provider_map.get(eid)
+                    if prov:
+                        terms.append(f"(EventID={eid} and Provider[@Name='{prov}'])")
+                    else:
+                        terms.append(f"EventID={eid}")
+                cond = " or ".join(terms)
                 query = f"/q:*[System[({cond}) and TimeCreated[timediff(@SystemTime) <= 86400000]]]"
                 cmd = [
                     _system_exe("wevtutil"),
@@ -8072,22 +8169,31 @@ class WindowsEvents:
                     if proc.returncode == 5 or "access is denied" in err_l:
                         _append_widget("  Access denied\n")
                         return None
+                    failed_chunks += 1
                     continue
 
                 completed_chunks += 1
                 if proc.stdout:
                     matched_ids = re.findall(r"<EventID[^>]*>(\d+)</EventID>", proc.stdout)
-                    if len(matched_ids) >= max_events_per_chunk:
+                    batch_capped = len(matched_ids) >= max_events_per_chunk
+                    if batch_capped:
                         capped = True
                     for raw_eid in matched_ids:
                         eid = int(raw_eid)
                         if eid in counts:
                             counts[eid] += 1
+                            if batch_capped:
+                                capped_eids.add(eid)
 
-            if timed_out_chunks > 0 and completed_chunks == 0:
-                result["Last 24 Hours"] = "Timed out (high event volume)"
-                _append_widget("  Timed out (high event volume)\n")
-                return result
+            if completed_chunks == 0:
+                if timed_out_chunks > 0:
+                    result["Last 24 Hours"] = "Timed out (high event volume)"
+                    _append_widget("  Timed out (high event volume)\n")
+                    return result
+                if failed_chunks > 0:
+                    result["Last 24 Hours"] = "Unavailable (Event Log query failed)"
+                    _append_widget("  Unavailable (Event Log query failed)\n")
+                    return result
 
             cat_lookup = category_map or {}
             events = []
@@ -8100,6 +8206,7 @@ class WindowsEvents:
                     "Category": cat_name,
                     "Priority": cat_prio,
                     "Count": counts.get(eid, 0),
+                    "Capped": eid in capped_eids,
                 })
 
             result["Last 24 Hours"] = events
@@ -8196,7 +8303,8 @@ class WindowsEvents:
             cat = _clip(e.get("Category", "General"), w_cat)
             eid = int(e.get("Event ID") or 0)
             cnt = int(e.get("Count") or 0)
-            cnt_str = f"{cnt}+" if (is_capped and cnt >= cap_limit) else str(cnt)
+            row_capped = bool(e.get("Capped")) or (is_capped and cnt >= cap_limit)
+            cnt_str = f"{cnt}+" if (row_capped and cnt > 0) else str(cnt)
             lines.append(
                 f" {desc:<{w_desc}}{gap}"
                 f"{eid:>{w_id}}{gap}"
@@ -8456,9 +8564,12 @@ class WindowsUpdates:
 
         for url, patterns in sources:
             try:
-                resp = requests.get(url, timeout=5)
-                resp.raise_for_status()
-                text = resp.text
+                import secuditor_loader
+                with secuditor_loader._new_hybrid_session() as sess:
+                    sess.headers.update({"User-Agent": secuditor_loader.get_client_user_agent()})
+                    resp = sess.get(url, timeout=6)
+                    resp.raise_for_status()
+                    text = resp.text
 
                 for name, pattern in patterns.items():
                     matches = cls._extract_builds_for_pattern(name, pattern, text, hotpatch_host=hotpatch_host)
@@ -8753,8 +8864,9 @@ class WindowsEnvironment:
     )
     _UNRESOLVED_VAR_RE = re.compile(r"%([A-Za-z0-9_() -]{1,64})%")
 
-    _WRITE_DIR_MASK = 0x00000002 | 0x00000004 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
-    _WRITE_REG_MASK = 0x00000002 | 0x00000004 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
+    # Concrete write/ownership bits only (GENERIC_ALL / GENERIC_WRITE expanded accurately in _check_dacl_writable)
+    _WRITE_DIR_MASK = 0x00000002 | 0x00000004 | 0x00040000 | 0x00080000
+    _WRITE_REG_MASK = 0x00000002 | 0x00000004 | 0x00040000 | 0x00080000
 
     _NON_ADMIN_SIDS = {
         "S-1-1-0": "Everyone",
@@ -8827,10 +8939,14 @@ class WindowsEnvironment:
                 continue
             if sid_str not in sid_map:
                 continue
-            # Expand GENERIC_ALL / GENERIC_WRITE to cover all write_mask bits for accurate allow/deny cancellation
-            eff_bits = mask
-            if mask & (0x10000000 | 0x40000000):
+            # Expand GENERIC_ALL (full write + DAC/owner) and GENERIC_WRITE (data/subkey write only),
+            # then clear generic bits so concrete allow/deny bitmasks cancel accurately.
+            eff_bits = int(mask) & 0xFFFFFFFF
+            if eff_bits & 0x10000000:  # GENERIC_ALL
                 eff_bits |= write_mask
+            if eff_bits & 0x40000000:  # GENERIC_WRITE
+                eff_bits |= (0x00000002 | 0x00000004)
+            eff_bits &= ~0xF0000000
             if ace_type in deny_types:
                 denied_masks[sid_str] = denied_masks.get(sid_str, 0) | eff_bits
             elif ace_type in allow_types:
@@ -8873,7 +8989,6 @@ class WindowsEnvironment:
             return True
         if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
             try:
-                import ctypes
                 k32 = ctypes.WinDLL(_system_exe("kernel32.dll"), use_last_error=True)
                 k32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
                 k32.GetDriveTypeW.restype = ctypes.c_uint
@@ -9408,13 +9523,31 @@ class WindowsEnvironment:
         eo = data.get("execution_overrides") or {}
         lines.append("Execution and Runtime Overrides:")
 
+        def _redact_env(raw_val, max_len=220):
+            s = str(raw_val or "")
+            # Redact URL-embedded credentials (scheme://user:pass@host)
+            s = re.sub(
+                r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@\"']+:)([^\s@\"']+)(@)",
+                r"\1[REDACTED]\3",
+                s,
+            )
+            # Redact JVM/CLI secret options (e.g. -Djavax.net.ssl.keyStorePassword=..., --token=..., secret=...)
+            s = re.sub(
+                r"(?i)((?:-D[\w.]*?(?:password|passwd|pwd|secret|token|key)|(?:--?|/)?(?:password|passwd|pwd|secret|token|api[-_]?key|auth[-_]?token))(?:\s*[=:]\s*|\s+))(?:\"[^\"]*\"|'[^']*'|\S+)",
+                r"\1[REDACTED]",
+                s,
+            )
+            if len(s) > max_len:
+                return s[: max_len - 3].rstrip() + "..."
+            return s
+
         cmd_ar = eo.get("cmd_autorun") or []
         lines.append("  CMD AutoRun:")
         if not cmd_ar:
             lines.append("    Not configured")
         else:
             for sc, val in cmd_ar:
-                lines.append(f"    [!] {sc}: {val}")
+                lines.append(f"    [!] {sc}: {_redact_env(val)}")
 
         ps_ar = eo.get("powershell_autorun") or []
         lines.append("  PowerShell AutoRun:")
@@ -9450,7 +9583,7 @@ class WindowsEnvironment:
                     elif key == "java_options":
                         is_risky = bool(re.search(r"(?:-javaagent|-agentlib|-agentpath)", vval, re.IGNORECASE))
                     prefix = "    [!] " if is_risky else "    "
-                    lines.append(f"{prefix}{sc}: {vname}={vval}")
+                    lines.append(f"{prefix}{sc}: {vname}={_redact_env(vval)}")
 
         lines.append("")
         lines.append(sep)
@@ -9465,7 +9598,7 @@ class WindowsEnvironment:
             lines.append("    None detected")
         else:
             for sc, tok, raw_s in unres[:15]:
-                lines.append(f"    {sc}: {tok} (in {raw_s})")
+                lines.append(f"    {sc}: {tok} (in {_redact_env(raw_s)})")
             if len(unres) > 15:
                 lines.append(f"    ... (+{len(unres) - 15} more)")
 
@@ -9475,7 +9608,9 @@ class WindowsEnvironment:
             lines.append("    None detected")
         else:
             for sc, vname, snip in srefs[:15]:
-                lines.append(f"    [!] {sc} {vname}: {snip}")
+                lines.append(f"    [!] {sc} {vname}: {_redact_env(snip)}")
+            if len(srefs) > 15:
+                lines.append(f"    ... (+{len(srefs) - 15} more)")
 
         uov = an.get("unexpected_overrides") or []
         lines.append("  Unexpected Overrides:")
@@ -9483,7 +9618,9 @@ class WindowsEnvironment:
             lines.append("    None detected")
         else:
             for sc, vname, vval in uov[:15]:
-                lines.append(f"    [!] {sc} overrides {vname}={vval}")
+                lines.append(f"    [!] {sc} overrides {vname}={_redact_env(vval)}")
+            if len(uov) > 15:
+                lines.append(f"    ... (+{len(uov) - 15} more)")
 
         return "\n".join(lines)
 

@@ -3,7 +3,20 @@ All notable changes to **Secuditor Lite** are documented in this file.
 
 ---
 
-## [2.5.0] – 2026-12-14 Latest
+## [2.5.1] – 2026-12-24 Latest
+- Upgraded Speed Test with Cloudflare Worker edge endpoints alongside dual native Canvas arc gauges
+- Consolidated public IP, ISP, and region lookups for NAT Status and Gateway Discovery through a single Cloudflare Worker
+- Switched real-time session logs and TXT Export Logs output to machine-readable format
+- Replaced psutil-only home screen hardware polling with a System32-pinned _KernelPulseSampler
+- Improved SSL/TLS Interception and Proxy Configuration scanners
+- Redesigned the About Secuditor, Check Updates, NAT Status, and Security Audit UI cards
+- Hardened update and OUI URL validation and switched Windows Update build retrieval to Hybrid SSL
+- Fixed DACL mask evaluation in SAM/SECURITY hives, Shared Folders, and Windows Environment
+- Code cleanup, bug fixes, UI improvements, and performance optimizations
+
+---
+
+## [2.5.0] – 2026-12-14
 - Added a Ping utility (ICMP and optional TCP port ping with IPv6 support) accessible from the toolbar
 - Added Windows Defender protection status and broad exclusion checks to Endpoint Security
 - Added PowerShell hardening and Application Control checks to Endpoint Security

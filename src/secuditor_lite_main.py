@@ -1,5 +1,23 @@
 # Secuditor Lite – Copyright (c) 2026 Menahem Levinski
 
+# Harden Windows DLL search order before importing third-party / native extension modules
+import os as _early_os
+import sys as _early_sys
+if _early_sys.platform == "win32":
+    try:
+        import ctypes as _early_ctypes
+        from ctypes import wintypes as _early_wintypes
+        _k32_path = _early_os.path.join(
+            _early_os.environ.get("SystemRoot", r"C:\Windows"), "System32", "kernel32.dll"
+        )
+        if _early_os.path.isfile(_k32_path):
+            _k32 = _early_ctypes.WinDLL(_k32_path)
+            _k32.SetDllDirectoryW.argtypes = [_early_wintypes.LPCWSTR]
+            _k32.SetDllDirectoryW.restype = _early_wintypes.BOOL
+            _k32.SetDllDirectoryW("")
+    except Exception:
+        pass
+
 # ===== THEME CONSTANTS & HELPERS (DARK / LIGHT) =====
 DARK_BG_CHROME = "#1B2028"       # Toolbar, frames, panedwindow, dialogs
 DARK_BG_SURFACE = "#11161D"      # Report, treeview, console, entries
@@ -22,7 +40,6 @@ DARK_FG_NA = "#94A3B8"           # N/A status
 
 THEMES = {
     "dark": {
-        "mode": "dark",
         "bg_chrome": DARK_BG_CHROME,
         "bg_surface": DARK_BG_SURFACE,
         "bg_control": DARK_BG_CONTROL,
@@ -60,7 +77,6 @@ THEMES = {
         "menu_active_fg": "#FFFFFF",
     },
     "light": {
-        "mode": "light",
         "bg_chrome": "#F0F0F0",
         "bg_surface": "#FFFFFF",
         "bg_control": "#E2E2E2",
@@ -353,10 +369,10 @@ def _create_dark_scrolled_text(parent, horiz_scroll=False, palette=None, **text_
 
     return container, text
 
-import requests, json, logging, time, psutil, html
+import json, logging, time, psutil, html
 import sys, io, re, os, posixpath, webbrowser, subprocess
 from pathlib import Path
-import socket, ssl, ipaddress, traceback
+import socket, ipaddress, traceback
 import ctypes, types
 from ctypes import wintypes
 import threading
@@ -364,7 +380,6 @@ import tkinter as tk
 
 from tkinter import ttk, filedialog, messagebox
 from urllib.parse import urlparse, unquote
-from requests.adapters import HTTPAdapter
 from datetime import datetime
 
 from secuditor_utilities import (
@@ -417,13 +432,6 @@ def safe_call(func):
         return f"Error: {e}"
 
 # ==== DYNAMIC FUNCTIONS ====
-# Remove CWD from default Windows DLL search order without breaking _MEIPASS/PyInstaller
-if sys.platform == "win32":
-    try:
-        ctypes.windll.kernel32.SetDllDirectoryW("")
-    except Exception:
-        pass
-
 _ALLOWED_DOWNLOAD_HOSTS = {"secuditor.com", "www.secuditor.com", "updates.secuditor.com"}
 _DEFAULT_WEBSITE_URL = "https://secuditor.com"
 _DEFAULT_VERSION_URL = "https://updates.secuditor.com/version.json"
@@ -445,7 +453,10 @@ def _get_default_theme_mode():
 def _is_safe_download_url(url: str) -> bool:
     if not isinstance(url, str):
         return False
-    parsed = urlparse(url.strip())
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        return False
+    parsed = urlparse(cleaned)
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https":
         return False
@@ -491,27 +502,6 @@ def _is_newer_version(latest, current) -> bool:
     current_t = current_t + (0,) * (max_len - len(current_t))
     return latest_t > current_t
 
-class _HybridSSLAdapter(HTTPAdapter):
-    """Verify HTTPS against both the OS certificate store and certifi CA bundle."""
-
-    def _build_ssl_context(self):
-        ctx = ssl.create_default_context()
-        try:
-            import certifi
-            ctx.load_verify_locations(cafile=certifi.where())
-        except Exception:
-            pass
-        return ctx
-
-    def init_poolmanager(self, *args, **kwargs):
-        kwargs["ssl_context"] = self._build_ssl_context()
-        return super().init_poolmanager(*args, **kwargs)
-
-    def proxy_manager_for(self, *args, **kwargs):
-        kwargs["ssl_context"] = self._build_ssl_context()
-        return super().proxy_manager_for(*args, **kwargs)
-
-
 def check_transmission_port(url: str, timeout: int = 2):
     target_url = url if "://" in url else f"http://{url}"
     parsed = urlparse(target_url)
@@ -521,9 +511,8 @@ def check_transmission_port(url: str, timeout: int = 2):
 
     start_time = time.perf_counter()
     try:
-        headers = {"User-Agent": "Secuditor-Lite"}
-        with requests.Session() as session:
-            session.mount("https://", _HybridSSLAdapter())
+        headers = {"User-Agent": secuditor_loader.get_client_user_agent()}
+        with secuditor_loader._new_hybrid_session() as session:
             with session.head(
                 target_url,
                 headers=headers,
@@ -643,8 +632,6 @@ def calculate_score_with_breakdown(data):
             _set_score(name, 0, "Pass", "Network Security", "Complies", "Med")
         elif verdict_norm == "Suspicious":
             _set_score(name, -15, "Fail", "Network Security", "Detected", "Med")
-        elif verdict_norm == "Unknown":
-            _set_score(name, -5, "Fail", "Network Security", "Unknown", "Med")
         else:
             _set_na(name)
 
@@ -760,13 +747,12 @@ def calculate_score_with_breakdown(data):
         management_ports = gw.detect_management_ports(gw_ip)
         exposed_port = isinstance(management_ports, str) and "Exposed" in management_ports
 
-        if vendor_short != "Unknown" or nat == "Detected":
-            if exposed_port:
-                _set_score("Network Gateway", -15, "Fail", vendor_display, "Exposed", "Med")
-            else:
-                _set_score("Network Gateway", 5, "Pass", vendor_display, "Operates", "Med")
+        if exposed_port:
+            _set_score("Network Gateway", -15, "Fail", vendor_display, "Exposed", "Med")
+        elif vendor_short != "Unknown" or nat == "Detected":
+            _set_score("Network Gateway", 5, "Pass", vendor_display, "Operates", "Med")
         else:
-            _set_score("Network Gateway", -15, "Fail", "Unknown Vendor", "Inactive", "Med")
+            _set_na("Network Gateway")
 
     _safe_section("Network Gateway", _score_gateway)
 
@@ -1249,6 +1235,12 @@ def calculate_score_with_breakdown(data):
             _set_na("SSL/TLS Interception")
             return
 
+        # Avoid re-running an uncached multi-host TLS probe on offline hosts if already evaluated as Unknown
+        prior_ssl_text = _as_str(data.get("SSL/TLS_Interception", "")) if isinstance(data, dict) else ""
+        if re.search(r"(?m)^Verdict:\s*\r?\n\s*Unknown\s*$", prior_ssl_text):
+            _set_na("SSL/TLS Interception")
+            return
+
         ssl_data = ensure_dict(SSLInspection().check_ssl_inspection(host="www.google.com", port=443))
         ssl_verdict = ssl_data.get("verdict", ssl_data.get("Verdict", "Unknown"))
         _score_interception_verdict("SSL/TLS Interception", ssl_verdict)
@@ -1278,12 +1270,388 @@ def calculate_score_with_breakdown(data):
     score = max(0, min(score, 100))
     return score, result, breakdown, config, gravity, severity
 
+_LOGFMT_TS_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s*")
+_LOGFMT_SYMBOL_PREFIX_RE = re.compile(r"^(?:\[\+\]|\[=\]|\[-\]|\[!\]|⚠️|⚠|❌|✔|✓|->)\s*")
+_LOGFMT_UNSAFE_VAL_RE = re.compile(r'[\s"=\\]')
+
+
+def _is_process_admin() -> bool:
+    """Return True if the current Windows process is elevated (System32-pinned shell32)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        shell32 = ctypes.WinDLL(os.path.join(sys32, "shell32.dll"))
+        shell32.IsUserAnAdmin.argtypes = []
+        shell32.IsUserAnAdmin.restype = wintypes.BOOL
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _logfmt_timestamp() -> str:
+    """Return local ISO-8601 timestamp with UTC offset, e.g. 2026-12-24T00:27:14+02:00."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _logfmt_escape(value) -> str:
+    """Format a single value safely for Option 4 logfmt (single-line, injection-safe)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    raw = str(value)
+    # Strip control/newline characters so untrusted data cannot forge extra log lines
+    clean = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", raw).strip()
+    if not clean or _LOGFMT_UNSAFE_VAL_RE.search(clean):
+        escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return clean
+
+
+def _format_logfmt(level: str, mod: str, msg: str, **fields) -> str:
+    """Build a single Option 4 structured logfmt line (ts=... level=... mod=... msg=... k=v)."""
+    lvl = str(level or "INFO").strip().upper()
+    if lvl not in ("OK", "INFO", "WARN", "ERROR"):
+        lvl = "INFO"
+    module = re.sub(r"[^a-z0-9_-]+", "", str(mod or "core").strip().lower()) or "core"
+    lvl_pad = " " * max(0, 5 - len(lvl))
+    mod_pad = " " * max(0, 6 - len(module))
+    parts = [
+        f"ts={_logfmt_timestamp()}",
+        f"level={lvl}{lvl_pad}",
+        f"mod={module}{mod_pad}",
+        f"msg={_logfmt_escape(msg)}",
+    ]
+    for k, v in fields.items():
+        if v is None:
+            continue
+        key_clean = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(k).strip())
+        if not key_clean:
+            continue
+        parts.append(f"{key_clean}={_logfmt_escape(v)}")
+    return " ".join(parts)
+
+
+def _classify_raw_log_line(raw_line: str, is_stderr: bool = False):
+    """Classify a legacy print/stderr line into (level, mod, clean_msg) for Option 4 logfmt."""
+    text = _LOGFMT_TS_PREFIX_RE.sub("", str(raw_line or "").strip()).strip()
+    lower = text.lower()
+
+    if is_stderr or any(tok in lower for tok in ("❌", "traceback", "exception", "failed", "error:")):
+        level = "ERROR"
+    elif any(tok in lower for tok in ("⚠️", "⚠", "timeout", "timed out", "unreachable", "could not", "invalid", "access denied", "restricted")):
+        level = "WARN"
+    elif (
+        text.startswith(("[+]", "[=]", "✔", "✓"))
+        or any(tok in lower for tok in ("up to date", "completed", "established", "retrieved successfully", "saved successfully"))
+    ):
+        level = "OK"
+    else:
+        level = "INFO"
+
+    if "oui" in lower:
+        mod = "oui"
+    elif "update" in lower or "version:" in lower or "latest available version" in lower:
+        mod = "update"
+    elif any(tok in lower for tok in ("audit", "single run", "summary report", "report")):
+        mod = "audit"
+    elif any(tok in lower for tok in ("connection", "port=", "speed", "nat", "lan", "wi-fi", "wifi", "traffic", "ping", "filescan")):
+        mod = "net"
+    else:
+        mod = "core"
+
+    clean_msg = _LOGFMT_SYMBOL_PREFIX_RE.sub("", text).strip() or text
+    return level, mod, clean_msg
+
+
+class _KernelPulseSampler:
+    """Native Windows hardware telemetry sampler matching Task Manager Performance tab accuracy.
+
+    Tier chain per metric:
+      - CPU:    pdh.dll (% Processor Utility, locale-safe English counter) -> kernel32.GetSystemTimes -> psutil
+      - Memory: kernel32.GlobalMemoryStatusEx (- pdh.dll Modified Page List Bytes for Task Manager In-Use parity) -> psutil
+      - Disk:   kernel32.GetDiskFreeSpaceExW (storage capacity) -> psutil
+    """
+
+    _PDH_FMT_DOUBLE = 0x00000200
+    _PDH_VALID_STATUSES = (0x00000000, 0x00000001)  # PDH_CSTATUS_VALID_DATA / PDH_CSTATUS_NEW_DATA
+    _PDH_CPU_COUNTER_PATH = r"\Processor Information(_Total)\% Processor Utility"
+    _PDH_MEM_MOD_COUNTER_PATH = r"\Memory\Modified Page List Bytes"
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", wintypes.DWORD),
+            ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+        class _U(ctypes.Union):
+            _fields_ = [
+                ("longValue", ctypes.c_long),
+                ("doubleValue", ctypes.c_double),
+                ("largeValue", ctypes.c_longlong),
+            ]
+
+        _anonymous_ = ("u",)
+        _fields_ = [("CStatus", wintypes.DWORD), ("u", _U)]
+
+    def __init__(self):
+        self._k32 = None
+        self._pdh = None
+        self._pdh_query = None
+        self._pdh_cpu_counter = None
+        self._pdh_mem_mod_counter = None
+        self._pdh_failures = 0
+        self._last_modified_bytes = 0
+        self._prev_sys_times = None
+        self._closed = False
+
+        if sys.platform == "win32":
+            self._init_kernel32()
+            self._init_pdh()
+            self._prime_sys_times()
+
+    def _init_kernel32(self):
+        try:
+            sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+            k32_path = os.path.join(sys32, "kernel32.dll")
+            if not os.path.isfile(k32_path):
+                return
+            k32 = ctypes.WinDLL(k32_path, use_last_error=True)
+            ft_p = ctypes.POINTER(self._FILETIME)
+            k32.GetSystemTimes.argtypes = [ft_p, ft_p, ft_p]
+            k32.GetSystemTimes.restype = wintypes.BOOL
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(self._MEMORYSTATUSEX)]
+            k32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+            u64_p = ctypes.POINTER(ctypes.c_uint64)
+            k32.GetDiskFreeSpaceExW.argtypes = [wintypes.LPCWSTR, u64_p, u64_p, u64_p]
+            k32.GetDiskFreeSpaceExW.restype = wintypes.BOOL
+            self._k32 = k32
+        except Exception:
+            self._k32 = None
+
+    def _init_pdh(self):
+        try:
+            sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+            pdh_path = os.path.join(sys32, "pdh.dll")
+            if not os.path.isfile(pdh_path):
+                return
+            pdh = ctypes.WinDLL(pdh_path, use_last_error=True)
+            pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(wintypes.HANDLE)]
+            pdh.PdhOpenQueryW.restype = wintypes.LONG
+            pdh.PdhAddEnglishCounterW.argtypes = [
+                wintypes.HANDLE, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(wintypes.HANDLE)
+            ]
+            pdh.PdhAddEnglishCounterW.restype = wintypes.LONG
+            pdh.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
+            pdh.PdhCollectQueryData.restype = wintypes.LONG
+            pdh.PdhGetFormattedCounterValue.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(self._PDH_FMT_COUNTERVALUE),
+            ]
+            pdh.PdhGetFormattedCounterValue.restype = wintypes.LONG
+            pdh.PdhCloseQuery.argtypes = [wintypes.HANDLE]
+            pdh.PdhCloseQuery.restype = wintypes.LONG
+
+            hq = wintypes.HANDLE()
+            hc_cpu = wintypes.HANDLE()
+            if pdh.PdhOpenQueryW(None, None, ctypes.byref(hq)) != 0:
+                return
+            if pdh.PdhAddEnglishCounterW(hq, self._PDH_CPU_COUNTER_PATH, None, ctypes.byref(hc_cpu)) != 0:
+                pdh.PdhCloseQuery(hq)
+                return
+
+            # Optional: Modified Page List Bytes for Task Manager Memory "In use" parity
+            hc_mod = wintypes.HANDLE()
+            if pdh.PdhAddEnglishCounterW(hq, self._PDH_MEM_MOD_COUNTER_PATH, None, ctypes.byref(hc_mod)) != 0:
+                hc_mod = None
+
+            # Collect initial baseline sample so the next read can compute a delta
+            if pdh.PdhCollectQueryData(hq) != 0:
+                pdh.PdhCloseQuery(hq)
+                return
+            self._pdh = pdh
+            self._pdh_query = hq
+            self._pdh_cpu_counter = hc_cpu
+            self._pdh_mem_mod_counter = hc_mod
+        except Exception:
+            self._close_pdh()
+
+    def _close_pdh(self):
+        hq = self._pdh_query
+        pdh = self._pdh
+        self._pdh_query = None
+        self._pdh_cpu_counter = None
+        self._pdh_mem_mod_counter = None
+        self._last_modified_bytes = 0
+        if hq and pdh is not None:
+            try:
+                pdh.PdhCloseQuery(hq)
+            except Exception:
+                pass
+
+    def close(self):
+        """Release native PDH query handle cleanly (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        self._close_pdh()
+
+    @staticmethod
+    def _ft_to_int(ft) -> int:
+        return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+    def _read_sys_times(self):
+        if self._k32 is None:
+            return None
+        idle, kernel, user = self._FILETIME(), self._FILETIME(), self._FILETIME()
+        if not self._k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        return (self._ft_to_int(idle), self._ft_to_int(kernel), self._ft_to_int(user))
+
+    def _prime_sys_times(self):
+        try:
+            self._prev_sys_times = self._read_sys_times()
+        except Exception:
+            self._prev_sys_times = None
+
+    def _read_pdh_double(self, counter_handle):
+        val = self._PDH_FMT_COUNTERVALUE()
+        rc = self._pdh.PdhGetFormattedCounterValue(
+            counter_handle, self._PDH_FMT_DOUBLE, None, ctypes.byref(val)
+        )
+        if rc != 0 or val.CStatus not in self._PDH_VALID_STATUSES:
+            return None
+        num = float(val.doubleValue)
+        if num != num or num == float("inf") or num == float("-inf"):
+            return None
+        return num
+
+    def _sample_cpu_pdh(self):
+        if self._closed or self._pdh is None or not self._pdh_query or not self._pdh_cpu_counter:
+            return None
+        try:
+            if self._pdh.PdhCollectQueryData(self._pdh_query) != 0:
+                raise OSError("PdhCollectQueryData failed")
+
+            # Capture Modified Page List Bytes from the same atomic PDH collection
+            if self._pdh_mem_mod_counter:
+                mod_val = self._read_pdh_double(self._pdh_mem_mod_counter)
+                if mod_val is not None and mod_val >= 0.0:
+                    self._last_modified_bytes = int(mod_val)
+
+            pct = self._read_pdh_double(self._pdh_cpu_counter)
+            if pct is None:
+                raise OSError("PDH CPU counter invalid")
+            self._pdh_failures = 0
+            # Match Windows Task Manager clamping under Turbo Boost (>100% raw utility)
+            return max(0.0, min(100.0, pct))
+        except Exception:
+            self._pdh_failures += 1
+            if self._pdh_failures >= 3:
+                self._close_pdh()
+            return None
+
+    def _sample_cpu_kernel(self):
+        try:
+            curr = self._read_sys_times()
+            if curr is None:
+                return None
+            prev = self._prev_sys_times
+            self._prev_sys_times = curr
+            if prev is None:
+                return None
+            d_idle = curr[0] - prev[0]
+            d_kernel = curr[1] - prev[1]
+            d_user = curr[2] - prev[2]
+            # On Windows, KernelTime includes IdleTime
+            total = d_kernel + d_user
+            if total <= 0:
+                return None
+            busy = total - d_idle
+            return max(0.0, min(100.0, 100.0 * busy / total))
+        except Exception:
+            return None
+
+    def sample_cpu(self) -> float:
+        # Keep kernel32 baseline fresh every tick so fallback is instantaneous if PDH drops out
+        kernel_pct = self._sample_cpu_kernel()
+        pdh_pct = self._sample_cpu_pdh()
+        if pdh_pct is not None:
+            return pdh_pct
+        if kernel_pct is not None:
+            return kernel_pct
+        try:
+            return max(0.0, min(100.0, float(psutil.cpu_percent(interval=None))))
+        except Exception:
+            return 0.0
+
+    def sample_memory(self):
+        """Return (mem_pct, used_gb, total_gb) matching Task Manager 'In use' (Total - Avail - Modified)."""
+        if self._k32 is not None:
+            try:
+                ms = self._MEMORYSTATUSEX()
+                ms.dwLength = ctypes.sizeof(ms)
+                if self._k32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                    total = int(ms.ullTotalPhys)
+                    avail = min(total, int(ms.ullAvailPhys))
+                    raw_used = total - avail
+                    mod_bytes = min(raw_used, max(0, int(self._last_modified_bytes)))
+                    used = raw_used - mod_bytes
+                    pct = max(0.0, min(100.0, 100.0 * used / total))
+                    return pct, used / (1024 ** 3), total / (1024 ** 3)
+            except Exception:
+                pass
+        try:
+            vm = psutil.virtual_memory()
+            return float(vm.percent), vm.used / (1024 ** 3), vm.total / (1024 ** 3)
+        except Exception:
+            return 0.0, None, None
+
+    def sample_disk(self, drive_root: str):
+        """Return (disk_pct, used_gb, total_gb) for storage capacity or (0.0, None, None) on failure."""
+        if self._k32 is not None:
+            try:
+                avail = ctypes.c_uint64(0)
+                total = ctypes.c_uint64(0)
+                free = ctypes.c_uint64(0)
+                if self._k32.GetDiskFreeSpaceExW(
+                    drive_root, ctypes.byref(avail), ctypes.byref(total), ctypes.byref(free)
+                ) and total.value > 0:
+                    tot = int(total.value)
+                    fre = min(tot, int(free.value))
+                    used = tot - fre
+                    pct = max(0.0, min(100.0, 100.0 * used / tot))
+                    return pct, used / (1024 ** 3), tot / (1024 ** 3)
+            except Exception:
+                pass
+        try:
+            du = psutil.disk_usage(drive_root)
+            return float(du.percent), du.used / (1024 ** 3), du.total / (1024 ** 3)
+        except Exception:
+            return 0.0, None, None
+
+
 # ===== CLASS GUI =====
 # --- Single-window with tree-per-function ---
 class OpSecGUI(tk.Tk):
     def __init__(self):
         super().__init__()
-        
+
+        # Prime native Windows Kernel Pulse early so first Welcome paint has a real CPU delta
+        self._kernel_pulse = _KernelPulseSampler()
+
         # --- Load oui.csv database to cache ---
         initialize_oui_database()
         
@@ -1312,10 +1680,6 @@ class OpSecGUI(tk.Tk):
         self.download_url = self.WEBSITE_URL
 
         self._idle_log_file = self.start_idle_logging()
-
-        self.internet_status = None  # initially unknown
-        self.internet_thread = threading.Thread(target=self.check_and_store_internet, daemon=True)
-        self.internet_thread.start()
 
         # --- Shared state ---
         self.FQDN = socket.getfqdn()
@@ -1730,13 +2094,19 @@ class OpSecGUI(tk.Tk):
     def _fetch_latest_version_detail(self):
         """Fetch latest version metadata from VERSION_URL. Returns (ok, latest_version, download_url, error_kind)."""
         try:
-            url = f"{self.VERSION_URL}?t={int(time.time())}"
+            sep = "&" if "?" in self.VERSION_URL else "?"
+            url = f"{self.VERSION_URL}{sep}t={int(time.time())}"
             headers = {"User-Agent": secuditor_loader.get_client_user_agent()}
-            with requests.Session() as session:
-                session.mount("https://", _HybridSSLAdapter())
-                response = session.get(url, headers=headers, timeout=2)
-                response.raise_for_status()
-                data = response.json()
+            with secuditor_loader._new_hybrid_session() as session:
+                raw_body = secuditor_loader._safe_get_validated(
+                    session,
+                    url,
+                    _is_safe_download_url,
+                    headers=headers,
+                    timeout=3,
+                    max_bytes=256 * 1024,
+                )
+                data = json.loads(raw_body.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("Update payload is not a JSON object")
             product_data = data.get("secuditor_lite", {})
@@ -1949,6 +2319,15 @@ class OpSecGUI(tk.Tk):
     # --- About version ---
     def show_about_version(self):
         p = self._palette()
+        is_dark = self._theme_mode == "dark"
+
+        col_pill_bg = "#123334" if is_dark else "#CCFBF1"
+        col_pill_fg = "#2DD4BF" if is_dark else "#0F766E"
+        col_tile_bg = "#161C25" if is_dark else "#F8FAFC"
+        col_tile_hover = "#1F2937" if is_dark else "#EEF2F7"
+        col_tile_border = "#2D3746" if is_dark else "#DCE3EC"
+        col_link = "#58A6FF" if is_dark else "#0369A1"
+
         about_win = tk.Toplevel(self, bg=p["bg_chrome"])
         about_win.withdraw()  # hide while configuring
 
@@ -1957,179 +2336,244 @@ class OpSecGUI(tk.Tk):
         about_win.title("About Secuditor")
         about_win.resizable(False, False)
 
-        # Set size
-        width, height = 400, 400
-        about_win.geometry(f"{width}x{height}")
+        def close_about(_e=None):
+            try:
+                if about_win.winfo_exists():
+                    about_win.destroy()
+            except tk.TclError:
+                pass
 
-        # Center on the main window
-        self.update_idletasks()
-        x = self.winfo_x() + (self.winfo_width() // 2) - (width // 2)
-        y = self.winfo_y() + (self.winfo_height() // 2) - (height // 2)
-        about_win.geometry(f"+{x}+{y}")
+        body = tk.Frame(about_win, bg=p["bg_chrome"])
+        body.pack(fill="both", expand=True, padx=16, pady=14)
 
-        # Logo
+        card = tk.Frame(
+            body,
+            bg=p["bg_surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            bd=0,
+        )
+        card.pack(fill="x", pady=(0, 12))
+
+        # Hero section (logo + name + version pill + copyright)
+        hero = tk.Frame(card, bg=p["bg_surface"])
+        hero.pack(fill="x", padx=14, pady=(14, 12))
+
         try:
             logo = tk.PhotoImage(
                 file=resource_path(r"icons\secuditor_logo.png")
             )
-
+            logo_frame = tk.Frame(
+                hero,
+                bg=col_tile_border,
+                bd=0,
+                padx=1,
+                pady=1,
+            )
+            logo_frame.pack(pady=(0, 10))
             logo_label = tk.Label(
-                about_win,
+                logo_frame,
                 image=logo,
-                bg=p["bg_chrome"],
-                bd=0
+                bg="#050B11",
+                bd=0,
             )
             logo_label.image = logo
-            logo_label.pack(pady=(15, 5))
-
+            logo_label.pack()
         except Exception:
             # Continue without the logo if it cannot be loaded
             pass
 
-        # Application Information
-        tk.Label(
-            about_win,
-            text=f"{self.APP_NAME} – Version {self.CURRENT_VERSION}",
-            bg=p["bg_chrome"],
-            fg=p["fg_primary"],
-            font=("Segoe UI", 11, "bold")
-        ).pack(pady=(2, 0))
+        title_row = tk.Frame(hero, bg=p["bg_surface"])
+        title_row.pack(pady=(0, 4))
 
         tk.Label(
-            about_win,
+            title_row,
+            text=self.APP_NAME,
+            bg=p["bg_surface"],
+            fg=p["fg_primary"],
+            font=("Segoe UI", 12, "bold"),
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Label(
+            title_row,
+            text=f"v{self.CURRENT_VERSION}",
+            bg=col_pill_bg,
+            fg=col_pill_fg,
+            font=("Consolas", 9, "bold"),
+            padx=7,
+            pady=1,
+        ).pack(side="left")
+
+        tk.Label(
+            hero,
             text=self.APP_COPYRIGHT,
-            bg=p["bg_chrome"],
+            bg=p["bg_surface"],
             fg=p["fg_muted"],
-            font=("Segoe UI", 9)
-        ).pack(pady=(4, 0))
-
-        # Separator
-        tk.Frame(
-            about_win,
-            height=1,
-            bg=p["border"]
-        ).pack(fill="x", padx=35, pady=(15, 10))
-
-        # Documents
-        documents_frame = tk.Frame(about_win, bg=p["bg_chrome"])
-        documents_frame.pack()
-
-        privacy_link = tk.Label(
-            documents_frame,
-            text="Privacy Policy (on GitHub)",
-            font=("Segoe UI", 10, "underline"),
-            bg=p["bg_chrome"],
-            fg=p["fg_link"],
-            cursor="hand2"
-        )
-        privacy_link.pack(pady=(0, 7))
-
-        privacy_link.bind(
-            "<Button-1>",
-            lambda e: webbrowser.open(self.PRIVACY_URL)
-        )
-
-        # License Agreement
-        def open_license(event=None):
-            about_win.grab_release()
-
-            webbrowser.open(self.LICENSE_URL)
-
-        license_link = tk.Label(
-            documents_frame,
-            text="License Agreement (on GitHub)",
-            font=("Segoe UI", 10, "underline"),
-            bg=p["bg_chrome"],
-            fg=p["fg_link"],
-            cursor="hand2"
-        )
-        license_link.pack()
-
-        license_link.bind(
-            "<Button-1>",
-            open_license
-        )
-
-        # Separator
-        tk.Frame(
-            about_win,
-            height=1,
-            bg=p["border"]
-        ).pack(fill="x", padx=35, pady=(15, 10))
-
-        # Contact & Website
-        info_frame = tk.Frame(about_win, bg=p["bg_chrome"])
-        info_frame.pack(pady=(8, 0))
-
-        # --- Contact ---
-        contact_frame = tk.Frame(info_frame, bg=p["bg_chrome"])
-        contact_frame.grid(row=0, column=0, padx=(0, 25))
-
-        tk.Label(
-            contact_frame,
-            text="Contact Us",
-            bg=p["bg_chrome"],
-            fg=p["fg_primary"],
-            font=("Segoe UI", 9, "bold")
+            font=("Segoe UI", 8),
         ).pack()
+
+        # Subtle divider
+        tk.Frame(card, height=1, bg=p["border"]).pack(fill="x")
+
+        # 2x2 clickable link tiles
+        tile_grid = tk.Frame(card, bg=p["bg_surface"])
+        tile_grid.pack(fill="x", padx=14, pady=12)
+        tile_grid.grid_columnconfigure(0, weight=1, uniform="about_tile")
+        tile_grid.grid_columnconfigure(1, weight=1, uniform="about_tile")
+
+        def _make_tile(row_idx, col_idx, heading, value_text, on_click):
+            tile = tk.Frame(
+                tile_grid,
+                bg=col_tile_bg,
+                highlightthickness=1,
+                highlightbackground=col_tile_border,
+                bd=0,
+                cursor="hand2",
+            )
+            tile.grid(
+                row=row_idx,
+                column=col_idx,
+                sticky="ew",
+                padx=(0, 4) if col_idx == 0 else (4, 0),
+                pady=(0, 8) if row_idx == 0 else (0, 0),
+            )
+            k_lbl = tk.Label(
+                tile,
+                text=heading,
+                bg=col_tile_bg,
+                fg=p["fg_muted"],
+                font=("Segoe UI", 7, "bold"),
+                anchor="w",
+                cursor="hand2",
+            )
+            k_lbl.pack(fill="x", padx=10, pady=(7, 1))
+            v_lbl = tk.Label(
+                tile,
+                text=value_text,
+                bg=col_tile_bg,
+                fg=col_link,
+                font=("Segoe UI", 9, "bold"),
+                anchor="w",
+                cursor="hand2",
+            )
+            v_lbl.pack(fill="x", padx=10, pady=(0, 7))
+
+            def _set_bg(bg_col):
+                tile.configure(bg=bg_col)
+                k_lbl.configure(bg=bg_col)
+                v_lbl.configure(bg=bg_col)
+
+            def _on_enter(_e):
+                _set_bg(col_tile_hover)
+
+            def _on_leave(_e):
+                _set_bg(col_tile_bg)
+
+            def _on_click(_e):
+                on_click()
+
+            for w in (tile, k_lbl, v_lbl):
+                w.bind("<Enter>", _on_enter)
+                w.bind("<Leave>", _on_leave)
+                w.bind("<Button-1>", _on_click)
 
         email_address = self.CONTACT_EMAIL
+        _make_tile(
+            0, 0,
+            "OFFICIAL WEBSITE",
+            f"{self.WEBSITE_DISPLAY} ↗",
+            lambda: webbrowser.open_new(self.WEBSITE_URL),
+        )
+        _make_tile(
+            0, 1,
+            "CONTACT US",
+            email_address,
+            lambda: webbrowser.open(f"mailto:{email_address}"),
+        )
+        _make_tile(
+            1, 0,
+            "PRIVACY POLICY",
+            "View on GitHub ↗",
+            lambda: webbrowser.open(self.PRIVACY_URL),
+        )
+        _make_tile(
+            1, 1,
+            "LICENSE AGREEMENT",
+            "View on GitHub ↗",
+            lambda: webbrowser.open(self.LICENSE_URL),
+        )
 
-        email_link = tk.Label(
-            contact_frame,
-            text=email_address,
-            bg=p["bg_chrome"],
-            fg=p["fg_link"],
+        # Action footer
+        footer = tk.Frame(body, bg=p["bg_chrome"])
+        footer.pack(fill="x")
+
+        close_btn = tk.Button(
+            footer,
+            text="Close",
+            width=10,
+            bg="#008C87",
+            fg="#FFFFFF",
+            activebackground="#007571",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            pady=4,
             cursor="hand2",
-            font=("Segoe UI", 10, "underline")
+            font=("Segoe UI", 9, "bold"),
+            command=close_about,
         )
-        email_link.pack(pady=(2, 0))
+        close_btn.pack(side="right")
 
-        email_link.bind(
-            "<Button-1>",
-            lambda e: webbrowser.open(f"mailto:{email_address}")
-        )
+        def open_updates():
+            close_about()
+            try:
+                self.after(10, self.check_update_clicked)
+            except tk.TclError:
+                pass
 
-        # --- Official Website ---
-        website_frame = tk.Frame(info_frame, bg=p["bg_chrome"])
-        website_frame.grid(row=0, column=1, padx=(25, 0))
-
-        tk.Label(
-            website_frame,
-            text="Official Website",
-            bg=p["bg_chrome"],
+        updates_btn = tk.Button(
+            footer,
+            text="Check Updates",
+            bg=p["dialog_btn_bg"],
             fg=p["fg_primary"],
-            font=("Segoe UI", 9, "bold")
-        ).pack()
-
-        website_link = tk.Label(
-            website_frame,
-            text=self.WEBSITE_DISPLAY,
-            bg=p["bg_chrome"],
-            fg=p["fg_link"],
+            activebackground=p["dialog_btn_active_bg"],
+            activeforeground=p["fg_primary"],
+            relief=p["dialog_btn_relief"],
+            bd=p["dialog_btn_bd"],
+            padx=12,
+            pady=3,
             cursor="hand2",
-            font=("Segoe UI", 10, "underline")
+            font=("Segoe UI", 9),
+            command=open_updates,
         )
-        website_link.pack(pady=(2, 0))
-
-        website_link.bind(
-            "<Button-1>",
-            lambda e: webbrowser.open_new(self.WEBSITE_URL)
-        )
+        updates_btn.pack(side="right", padx=(0, 8))
 
         # Keyboard shortcuts
-        about_win.bind(
-            "<Return>",
-            lambda e: about_win.destroy()
-        )
+        about_win.bind("<Return>", close_about)
+        about_win.bind("<Escape>", close_about)
 
-        about_win.bind(
-            "<Escape>",
-            lambda e: about_win.destroy()
-        )
+        # Size & center safely within screen bounds
+        win_w = 432
+        about_win.update_idletasks()
+        win_h = max(360, about_win.winfo_reqheight() + 4)
+        self.update_idletasks()
+        sw = about_win.winfo_screenwidth()
+        sh = about_win.winfo_screenheight()
+        try:
+            is_iconic = self.state() == "iconic"
+        except tk.TclError:
+            is_iconic = False
+        main_x = self.winfo_x()
+        main_y = self.winfo_y()
+        if is_iconic or main_x <= -10000 or main_y <= -10000:
+            pos_x = max(0, (sw - win_w) // 2)
+            pos_y = max(0, (sh - win_h) // 2)
+        else:
+            pos_x = max(0, min(main_x + (self.winfo_width() - win_w) // 2, max(0, sw - win_w)))
+            pos_y = max(0, min(main_y + (self.winfo_height() - win_h) // 2, max(0, sh - win_h)))
+        about_win.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
 
         # Make modal
-        _apply_dark_titlebar(about_win, dark=(self._theme_mode == "dark"))
         attach_native_modal(self, about_win)
 
         self.wait_window(about_win)
@@ -2139,66 +2583,178 @@ class OpSecGUI(tk.Tk):
 
         print("Check Update function started")
         p = self._palette()
-        
+        is_dark = self._theme_mode == "dark"
+
+        col_ok = "#22C55E" if is_dark else "#16A34A"
+        col_ok_bg = "#143022" if is_dark else "#DCFCE7"
+        col_warn = "#FBBF24" if is_dark else "#B45309"
+        col_warn_bg = "#332811" if is_dark else "#FEF3C7"
+        col_err = "#F87171" if is_dark else "#DC2626"
+        col_err_bg = "#351A1F" if is_dark else "#FEE2E2"
+        col_sub = "#181F29" if is_dark else "#F8FAFC"
+
         update_win = tk.Toplevel(self, bg=p["bg_chrome"])
         update_win.withdraw()
 
         set_window_icon(update_win)
 
-        # Keyboard shortcuts
-        update_win.bind(
-            "<Escape>",
-            lambda e: update_win.destroy()
-        )
-        
+        def close_update(_e=None):
+            try:
+                if update_win.winfo_exists():
+                    update_win.destroy()
+            except tk.TclError:
+                pass
+
+        update_win.bind("<Escape>", close_update)
         update_win.title("Check Updates")
         update_win.resizable(False, False)
 
-        width, height = 350, 150
-        self.update_idletasks()
-        sw = update_win.winfo_screenwidth()
-        sh = update_win.winfo_screenheight()
-        try:
-            is_iconic = self.state() == "iconic"
-        except tk.TclError:
-            is_iconic = False
-        main_x = self.winfo_x()
-        main_y = self.winfo_y()
-        if is_iconic or main_x <= -10000 or main_y <= -10000:
-            pos_x = max(0, (sw - width) // 2)
-            pos_y = max(0, (sh - height) // 2)
-        else:
-            pos_x = max(0, min(main_x + (self.winfo_width() - width) // 2, max(0, sw - width)))
-            pos_y = max(0, min(main_y + (self.winfo_height() - height) // 2, max(0, sh - height)))
-        update_win.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
+        win_w = 424
+
+        def _center_update(w, h):
+            self.update_idletasks()
+            sw = update_win.winfo_screenwidth()
+            sh = update_win.winfo_screenheight()
+            try:
+                is_iconic = self.state() == "iconic"
+            except tk.TclError:
+                is_iconic = False
+            main_x = self.winfo_x()
+            main_y = self.winfo_y()
+            if is_iconic or main_x <= -10000 or main_y <= -10000:
+                pos_x = max(0, (sw - w) // 2)
+                pos_y = max(0, (sh - h) // 2)
+            else:
+                pos_x = max(0, min(main_x + (self.winfo_width() - w) // 2, max(0, sw - w)))
+                pos_y = max(0, min(main_y + (self.winfo_height() - h) // 2, max(0, sh - h)))
+            update_win.geometry(f"{w}x{h}+{pos_x}+{pos_y}")
+
+        body = tk.Frame(update_win, bg=p["bg_chrome"])
+        body.pack(fill="both", expand=True, padx=16, pady=14)
+
+        card = tk.Frame(
+            body,
+            bg=p["bg_surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            bd=0,
+        )
+        card.pack(fill="x", pady=(0, 12))
+
+        card_inner = tk.Frame(card, bg=p["bg_surface"])
+        card_inner.pack(fill="x", padx=14, pady=12)
+
+        # Status row
+        hdr_row = tk.Frame(card_inner, bg=p["bg_surface"])
+        hdr_row.pack(fill="x", pady=(0, 10))
 
         status_label = tk.Label(
-            update_win,
-            text="Checking for updates...",
-            bg=p["bg_chrome"],
+            hdr_row,
+            text="● Checking for updates...",
+            bg=p["bg_surface"],
             fg=p["fg_primary"],
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 9, "bold"),
         )
-        status_label.pack(pady=20)
+        status_label.pack(side="left")
 
-        def close_update():
-            update_win.destroy()
+        pill_label = tk.Label(
+            hdr_row,
+            text="Checking",
+            bg=p["bg_control"],
+            fg=p["fg_muted"],
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=2,
+        )
+        pill_label.pack(side="right")
 
-        def _make_ok_btn():
-            return tk.Button(
-                update_win,
-                text="OK",
-                width=8,
-                bg=p["dialog_btn_bg"],
-                fg=p["fg_primary"],
-                activebackground=p["dialog_btn_active_bg"],
-                activeforeground=p["fg_primary"],
-                relief=p["dialog_btn_relief"],
-                bd=p["dialog_btn_bd"],
-                command=close_update,
+        # Installed vs Latest comparison boxes
+        ver_grid = tk.Frame(card_inner, bg=p["bg_surface"])
+        ver_grid.pack(fill="x")
+        ver_grid.grid_columnconfigure(0, weight=1, uniform="ver_col")
+        ver_grid.grid_columnconfigure(1, weight=1, uniform="ver_col")
+
+        def _make_ver_box(col_idx, heading, initial_val):
+            box = tk.Frame(
+                ver_grid,
+                bg=col_sub,
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                bd=0,
             )
+            box.grid(row=0, column=col_idx, sticky="ew", padx=(0, 5) if col_idx == 0 else (5, 0))
+            tk.Label(
+                box,
+                text=heading,
+                bg=col_sub,
+                fg=p["fg_muted"],
+                font=("Segoe UI", 8, "bold"),
+            ).pack(pady=(7, 1))
+            val_lbl = tk.Label(
+                box,
+                text=initial_val,
+                bg=col_sub,
+                fg=p["fg_primary"],
+                font=("Consolas", 11, "bold"),
+            )
+            val_lbl.pack(pady=(0, 7))
+            return val_lbl
 
-        _apply_dark_titlebar(update_win, dark=(self._theme_mode == "dark"))
+        _make_ver_box(0, "INSTALLED", f"v{self.CURRENT_VERSION}")
+        latest_val_lbl = _make_ver_box(1, "LATEST", "…")
+
+        detail_lbl = tk.Label(
+            card_inner,
+            text="",
+            bg=p["bg_surface"],
+            fg=p["fg_muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+            wraplength=360,
+        )
+
+        # Action footer
+        footer = tk.Frame(body, bg=p["bg_chrome"])
+        footer.pack(fill="x")
+
+        close_btn = tk.Button(
+            footer,
+            text="Close",
+            width=10,
+            bg=p["dialog_btn_bg"],
+            fg=p["fg_primary"],
+            activebackground=p["dialog_btn_active_bg"],
+            activeforeground=p["fg_primary"],
+            relief=p["dialog_btn_relief"],
+            bd=p["dialog_btn_bd"],
+            font=("Segoe UI", 9),
+            command=close_update,
+        )
+        close_btn.pack(side="right")
+
+        download_btn = tk.Button(
+            footer,
+            text="Download Update ↗",
+            bg="#008C87",
+            fg="#FFFFFF",
+            activebackground="#007571",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        def _fit_update_win():
+            try:
+                update_win.update_idletasks()
+                _center_update(win_w, max(196, update_win.winfo_reqheight() + 4))
+            except tk.TclError:
+                pass
+
+        _fit_update_win()
         attach_native_modal(self, update_win)
 
         def _render_update_result(connected, ok, latest_ver, dl_url, err_kind):
@@ -2226,50 +2782,55 @@ class OpSecGUI(tk.Tk):
                 except Exception:
                     pass
 
+                latest_val_lbl.config(text=f"v{self.latest_version}", fg=col_ok)
+
                 if self.version_check:
-                    status_label.config(
-                        text=f"⚠️ Update Available! (Latest: {self.latest_version})"
-                    )
+                    status_label.config(text="● Update Available", fg=col_warn)
+                    pill_label.config(text="New Release", bg=col_warn_bg, fg=col_warn)
                     print("Check Update function completed")
 
                     def open_download():
                         safe_url = self.download_url if _is_safe_download_url(self.download_url) else self.WEBSITE_URL
                         webbrowser.open(safe_url)
-                        self.clipboard_clear()
-                        self.clipboard_append(safe_url)
-                        self.update()
+                        try:
+                            self.clipboard_clear()
+                            self.clipboard_append(safe_url)
+                            self.update_idletasks()
+                        except tk.TclError:
+                            pass
 
-                    download_btn = tk.Button(
-                        update_win,
-                        text=f"Download ({self.download_url})",
-                        fg=p["fg_link"],
-                        bg=p["bg_chrome"],
-                        activebackground=p["bg_hover"],
-                        activeforeground=p["fg_link"],
-                        cursor="hand2",
-                        relief="flat",
-                        font=("Segoe UI", 10, "underline"),
-                        command=open_download
-                    )
-                    download_btn.pack(pady=10)
+                    download_btn.configure(command=open_download)
+                    if not download_btn.winfo_ismapped():
+                        download_btn.pack(side="right", padx=(0, 8))
                 else:
-                    status_label.config(
-                        text=f"✔ You are Up to Date (v{self.CURRENT_VERSION})"
-                    )
+                    status_label.config(text="✔ You are Up to Date", fg=col_ok)
+                    pill_label.config(text="Current", bg=col_ok_bg, fg=col_ok)
                     print("Check Update function completed")
-                    ok_btn = _make_ok_btn()
-                    ok_btn.pack(pady=10)
             elif err_kind == "invalid_response":
-                status_label.config(text="❌ Update Check Failed (Invalid Server Response)")
-                ok_btn = _make_ok_btn()
-                ok_btn.pack(pady=10)
+                status_label.config(text="✖ Update Check Failed", fg=col_err)
+                pill_label.config(text="Error", bg=col_err_bg, fg=col_err)
+                latest_val_lbl.config(text="Error", fg=col_err)
+                detail_lbl.config(text="Invalid response received from the update server.")
+                detail_lbl.pack(fill="x", pady=(8, 0))
                 print("Check Update function failed. Invalid Server Response")
+            elif connected:
+                status_label.config(text="✖ Update Check Failed", fg=col_err)
+                pill_label.config(text="Error", bg=col_err_bg, fg=col_err)
+                latest_val_lbl.config(text="Unavailable", fg=col_err)
+                detail_lbl.config(text="Update server is temporarily unreachable.")
+                detail_lbl.pack(fill="x", pady=(8, 0))
+                print("Update check error: Update server unreachable.")
+                print("Check Update function failed. Server unreachable")
             else:
-                status_label.config(text="❌ Update Check Failed (No Internet or Server Error)")
+                status_label.config(text="✖ Update Check Failed", fg=col_err)
+                pill_label.config(text="Offline", bg=col_err_bg, fg=col_err)
+                latest_val_lbl.config(text="Unavailable", fg=col_err)
+                detail_lbl.config(text="No internet connection or update server unreachable.")
+                detail_lbl.pack(fill="x", pady=(8, 0))
                 print("Update check error: No internet connection or server unreachable.")
-                ok_btn = _make_ok_btn()
-                ok_btn.pack(pady=10)
                 print("Check Update function failed. No internet connection")
+
+            _fit_update_win()
 
         def _update_worker():
             ok, latest_ver, dl_url, err_kind = self._fetch_latest_version_detail()
@@ -2285,7 +2846,7 @@ class OpSecGUI(tk.Tk):
                     0,
                     lambda: _render_update_result(connected, ok, latest_ver, dl_url, err_kind),
                 )
-            except tk.TclError:
+            except (tk.TclError, RuntimeError):
                 pass
 
         threading.Thread(target=_update_worker, daemon=True, name="Check-Update").start()
@@ -2310,16 +2871,54 @@ class OpSecGUI(tk.Tk):
 
     def destroy(self):
         self._stop_host_pulse()
+        kp = getattr(self, "_kernel_pulse", None)
+        if kp is not None:
+            try:
+                kp.close()
+            except Exception:
+                pass
         self._close_realtime_log()
         super().destroy()
 
     def show_exit_program(self):
         self._on_main_close()
 
+    def _write_logfmt_line(self, formatted_line: str):
+        """Write a pre-formatted Option 4 logfmt line under lock to memory buffer and disk log."""
+        line_out = formatted_line + "\n"
+        lock = getattr(self, "_log_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            for stream in (
+                getattr(self, "_idle_log_file", None),
+                getattr(self, "_realtime_log_file", None),
+            ):
+                if stream is None or getattr(stream, "closed", False):
+                    continue
+                try:
+                    stream.write(line_out)
+                    stream.flush()
+                except Exception:
+                    pass
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _emit_logfmt(self, level: str, mod: str, msg: str, **fields):
+        """Emit a structured Option 4 logfmt entry to memory buffer, real-time .log, and console stdout."""
+        formatted = _format_logfmt(level, mod, msg, **fields)
+        self._write_logfmt_line(formatted)
+        orig_out = getattr(self, "_orig_stdout", None)
+        if orig_out is not None and not getattr(orig_out, "closed", False):
+            try:
+                orig_out.write(formatted + "\n")
+                orig_out.flush()
+            except Exception:
+                pass
+
     # --- Start capturing IDLE Shell output automatically ---
     def start_idle_logging(self):
-
-        timestamp = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
 
         timestamp_file = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         
@@ -2333,34 +2932,12 @@ class OpSecGUI(tk.Tk):
         log_dir = os.path.join(local_app_data, "Secuditor Lite", "Logs")
 
         log_file = None
-        log_path = None
         try:
             os.makedirs(log_dir, exist_ok=True)
             candidate_path = os.path.join(log_dir, f"secuditor_{timestamp_file}.log")
             log_file = open(candidate_path, "a", encoding="utf-8", buffering=1)
-            log_path = candidate_path
         except OSError:
             log_file = None
-            log_path = None
-
-        if log_file:
-            try:
-                log_file.write("\n")
-
-                separator = "=" * 51
-
-                log_file.write(f"{separator}\n")
-                log_file.write(f"{timestamp} - Secuditor Lite Started\n")
-                log_file.write(f"{separator}\n")
-
-                log_file.flush()
-            except OSError:
-                try:
-                    log_file.close()
-                except OSError:
-                    pass
-                log_file = None
-                log_path = None
 
         # Save references
         self._idle_log_file = log_buffer
@@ -2369,75 +2946,102 @@ class OpSecGUI(tk.Tk):
         # Save original streams
         orig_stdout = sys.stdout
         orig_stderr = sys.stderr
+        self._orig_stdout = orig_stdout
+        self._orig_stderr = orig_stderr
         log_lock = threading.Lock()
         self._log_lock = log_lock
 
         class TeeStream:
-            def __init__(self, *streams):
-                self.streams = streams
+            def __init__(self, terminal_stream, log_streams, is_stderr=False):
+                self.terminal_stream = terminal_stream
+                self.log_streams = log_streams
+                self.is_stderr = is_stderr
                 self.buffer = ""
+
+            def _emit_line(self, raw_line):
+                stripped = raw_line.strip()
+                if not stripped:
+                    return
+                level, mod, clean_msg = _classify_raw_log_line(stripped, is_stderr=self.is_stderr)
+                logfmt_line = _format_logfmt(level, mod, clean_msg)
+
+                if self.terminal_stream is not None and not getattr(self.terminal_stream, "closed", False):
+                    try:
+                        self.terminal_stream.write(logfmt_line + "\n")
+                        self.terminal_stream.flush()
+                    except Exception:
+                        pass
+
+                for s in self.log_streams:
+                    if s is None or getattr(s, "closed", False):
+                        continue
+                    try:
+                        s.write(logfmt_line + "\n")
+                        s.flush()
+                    except Exception:
+                        pass
 
             def write(self, data):
                 if not data:
                     return 0
                 with log_lock:
                     self.buffer += data
-
                     while "\n" in self.buffer:
                         line, self.buffer = self.buffer.split("\n", 1)
-
-                        if line.strip():
-                            ts = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
-                            line = f"{ts} {line}"
-
-                        for s in self.streams:
-                            if getattr(s, "closed", False):
-                                continue
-                            try:
-                                s.write(line + "\n")
-                                s.flush()
-                            except Exception:
-                                pass
+                        self._emit_line(line)
                 return len(data)
 
             def flush(self):
                 with log_lock:
                     if self.buffer:
                         line, self.buffer = self.buffer, ""
-                        if line.strip():
-                            ts = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
-                            line = f"{ts} {line}"
-                        for s in self.streams:
-                            if getattr(s, "closed", False):
-                                continue
-                            try:
-                                s.write(line)
-                            except Exception:
-                                pass
-                    for s in self.streams:
-                        if getattr(s, "closed", False):
+                        self._emit_line(line)
+                    for s in [self.terminal_stream, *self.log_streams]:
+                        if s is None or getattr(s, "closed", False):
                             continue
                         try:
                             s.flush()
                         except Exception:
                             pass
 
-        # Redirect stdout/stderr to both terminal and memory (and disk if writable)
-        streams_out = [orig_stdout, log_buffer] + ([log_file] if log_file else [])
-        streams_err = [orig_stderr, log_buffer] + ([log_file] if log_file else [])
-        sys.stdout = TeeStream(*streams_out)
-        sys.stderr = TeeStream(*streams_err)
+        # Redirect stdout/stderr to terminal + structured Option 4 logfmt memory/disk streams
+        log_targets = [log_buffer] + ([log_file] if log_file else [])
+        sys.stdout = TeeStream(orig_stdout, log_targets, is_stderr=False)
+        sys.stderr = TeeStream(orig_stderr, log_targets, is_stderr=True)
 
-        # Capture uncaught exceptions
+        # Capture uncaught exceptions cleanly as sanitized logfmt
         def log_exceptions(exc_type, exc_value, exc_traceback):
             sys.__excepthook__(exc_type, exc_value, exc_traceback)
-            if log_buffer:
-                with log_lock:
-                    traceback.print_exception(exc_type, exc_value, exc_traceback, file=log_buffer)
+            try:
+                tb_lines = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback)).splitlines()
+                tail = " | ".join(l.strip() for l in tb_lines[-4:] if l.strip())
+                self._write_logfmt_line(
+                    _format_logfmt(
+                        "ERROR",
+                        "core",
+                        "Uncaught exception",
+                        exc_type=getattr(exc_type, "__name__", str(exc_type)),
+                        exc_msg=str(exc_value),
+                        trace=tail,
+                    )
+                )
+            except Exception:
+                pass
 
         sys.excepthook = log_exceptions
-        
-        print(f"Secuditor console logging started")
+
+        try:
+            host_name = socket.gethostname()
+        except Exception:
+            host_name = "unknown"
+        self._emit_logfmt(
+            "INFO",
+            "core",
+            "Secuditor Lite started",
+            ver=getattr(self, "CURRENT_VERSION", "unknown"),
+            host=host_name,
+            admin=_is_process_admin(),
+        )
         return log_buffer
 
     # --- Wrap Tk console insert method ---
@@ -2451,37 +3055,18 @@ class OpSecGUI(tk.Tk):
 
             stripped = text.strip()
 
-            # Only timestamp if logging is enabled
-            if getattr(self, "_wrap_console_enabled", False) and stripped and stripped not in (".", "✓"):
+            # Timestamp new console lines only (skip progress dots, checkmarks, continuation suffixes, or pre-timestamped lines)
+            if (
+                getattr(self, "_wrap_console_enabled", False)
+                and stripped
+                and stripped not in (".", "✓")
+                and not _LOGFMT_TS_PREFIX_RE.match(stripped)
+                and not text.startswith((" Timeout after ", " Error: "))
+            ):
                 timestamp = datetime.now().strftime("[%Y-%m-%d %H:%M:%S] ")
                 text = timestamp + text
 
             original_insert(index, text, *args, **kwargs)
-
-            # Logging
-            if getattr(self, "_wrap_console_enabled", False):
-                lock = getattr(self, "_log_lock", None)
-                if lock is not None:
-                    lock.acquire()
-                try:
-                    # Memory buffer
-                    if hasattr(self, "_idle_log_file") and self._idle_log_file:
-                        try:
-                            self._idle_log_file.write(text)
-                            self._idle_log_file.flush()
-                        except Exception:
-                            pass
-
-                    # Real-time disk log
-                    if hasattr(self, "_realtime_log_file") and self._realtime_log_file:
-                        try:
-                            self._realtime_log_file.write(text)
-                            self._realtime_log_file.flush()
-                        except Exception:
-                            pass
-                finally:
-                    if lock is not None:
-                        lock.release()
 
         console.insert = types.MethodType(new_insert, console)
         
@@ -2522,7 +3107,8 @@ class OpSecGUI(tk.Tk):
                 title="Save Logs As",
                 defaultextension=".txt",
                 filetypes=[
-                    ("Text Files", "*.txt"),
+                    ("Text Files (logfmt)", "*.txt"),
+                    ("Log Files (logfmt)", "*.log"),
                     ("All Files", "*.*")
                 ],
                 parent=self
@@ -2628,22 +3214,22 @@ class OpSecGUI(tk.Tk):
         # --- Right-aligned utility & audit buttons ---
         # Packed right-to-left -> renders left-to-right as:
         # Audit | Filescan | Traffic | Ping | Wi-Fi | LAN | NAT | Speed
-        self.upt_btn, _       = _make_tb_button("right", "speed",     "Speed",    self.show_download_speed, padx=0)
-        self.network_btn, _   = _make_tb_button("right", "network",   "NAT",      self.show_network_status, padx=0)
-        self.lan_btn, _       = _make_tb_button("right", "lan",       "LAN",      self.show_lanscan_run,    padx=0)
-        self.wifi_btn, _      = _make_tb_button("right", "wifi",      "Wi-Fi",    self.show_wifi_audit_run, padx=2)
-        self.ping_btn, _      = _make_tb_button("right", "ping",      "Ping",     self.show_ping_run,       padx=2)
-        self.traf_btn, _      = _make_tb_button("right", "traf",      "Traffic",  self.show_traflow_run,    padx=2)
-        self.filecheck_btn, _ = _make_tb_button("right", "filecheck", "Filescan", self.show_filecheck_run,  padx=2)
-        self.run_btn, _       = _make_tb_button("right", "run",       "Audit",    self.ask_run_full_audit,  padx=2)
+        _make_tb_button("right", "speed",     "Speed",    self.show_download_speed, padx=0)
+        _make_tb_button("right", "network",   "NAT",      self.show_network_status, padx=0)
+        _make_tb_button("right", "lan",       "LAN",      self.show_lanscan_run,    padx=0)
+        _make_tb_button("right", "wifi",      "Wi-Fi",    self.show_wifi_audit_run, padx=2)
+        _make_tb_button("right", "ping",      "Ping",     self.show_ping_run,       padx=2)
+        _make_tb_button("right", "traf",      "Traffic",  self.show_traflow_run,    padx=2)
+        _make_tb_button("right", "filecheck", "Filescan", self.show_filecheck_run,  padx=2)
+        _make_tb_button("right", "run",       "Audit",    self.ask_run_full_audit,  padx=2)
 
         # --- Left-aligned buttons: Menu, Home, About, Export, Theme Toggle ---
         self.menu_button, _ = _make_tb_button("left", "menu",  "Menu",   padx=0, is_menubutton=True)
-        self.home_btn, _    = _make_tb_button("left", "home",  "Home",   self.show_welcome_screen, padx=(5, 0))
-        self.about_btn, _   = _make_tb_button("left", "about", "About",  self.show_about_version,  padx=(5, 0))
-        self.txt_btn, _     = _make_tb_button("left", "txt",   "Export", self.save_as_txt_clicked, padx=(5, 0))
+        _make_tb_button("left", "home",  "Home",   self.show_welcome_screen, padx=(5, 0))
+        _make_tb_button("left", "about", "About",  self.show_about_version,  padx=(5, 0))
+        _make_tb_button("left", "txt",   "Export", self.save_as_txt_clicked, padx=(5, 0))
         toggle_text = "Light" if self._theme_mode == "dark" else "Dark"
-        self.theme_btn, self.theme_label = _make_tb_button(
+        _, self.theme_label = _make_tb_button(
             "left", "toggle", toggle_text, self.toggle_theme, padx=(5, 0)
         )
 
@@ -3457,66 +4043,171 @@ class OpSecGUI(tk.Tk):
         self.stop_wrap_console_logging()
 
     # --- Check Internet Connection ---
-    def check_and_store_internet(self):
-        status = self.net_status.check_internet_connection()
-        self.internet_status = status["Connected"]
-        print(f"Internet connected: {self.internet_status}")
-
     # --- Ask Run Full Audit ---
     def ask_run_full_audit(self):
         p = self._palette()
+        is_dark = self._theme_mode == "dark"
+
+        col_warn = "#FBBF24" if is_dark else "#B45309"
+        col_warn_bg = "#332811" if is_dark else "#FEF3C7"
+
+        is_admin = False
+        try:
+            sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+            shell32 = ctypes.WinDLL(os.path.join(sys32, "shell32.dll"))
+            is_admin = bool(shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+
         prompt = tk.Toplevel(self, bg=p["bg_chrome"])
         prompt.withdraw()
-
         set_window_icon(prompt)
-        
+
         prompt.title("Security Audit")
         prompt.resizable(False, False)
 
-        win_w, win_h = 320, 150
-        self.update_idletasks()
-        main_x = self.winfo_x()
-        main_y = self.winfo_y()
-        main_w = self.winfo_width()
-        main_h = self.winfo_height()
-        pos_x = main_x + (main_w - win_w) // 2
-        pos_y = main_y + (main_h - win_h) // 2
-        prompt.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        body = tk.Frame(prompt, bg=p["bg_chrome"])
+        body.pack(fill="both", expand=True, padx=16, pady=14)
 
-        msg_text = "Do you want to start the security audit now?\nIt may take a few minutes."
+        card = tk.Frame(
+            body,
+            bg=p["bg_surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            bd=0,
+        )
+        card.pack(fill="x", pady=(0, 12))
+
+        card_inner = tk.Frame(card, bg=p["bg_surface"])
+        card_inner.pack(fill="x", padx=14, pady=12)
+
+        hdr = tk.Frame(card_inner, bg=p["bg_surface"])
+        hdr.pack(fill="x", pady=(0, 6))
+
         tk.Label(
-            prompt,
-            text=msg_text,
-            font=("Segoe UI", 10),
-            bg=p["bg_chrome"],
+            hdr,
+            text="Start Full Security Audit?",
+            bg=p["bg_surface"],
             fg=p["fg_primary"],
-            justify="center",
-            wraplength=300,
-        ).pack(pady=(16, 8))
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left")
+
+        total_nodes = len(getattr(self, "checks", []))
+        tk.Label(
+            hdr,
+            text=f"{total_nodes} Nodes · Read-Only",
+            bg=p["bg_surface"],
+            fg=p["fg_muted"],
+            font=("Consolas", 8),
+        ).pack(side="right")
+
+        tk.Label(
+            card_inner,
+            text="Audits endpoint controls, network posture, local policies, environment integrity, and more. It may take a few minutes.",
+            bg=p["bg_surface"],
+            fg=p["fg_muted"],
+            font=("Segoe UI", 9),
+            justify="left",
+            anchor="w",
+            wraplength=368,
+        ).pack(fill="x", pady=(0, 10) if not is_admin else (0, 0))
+
+        # Live privilege status banner (shown when running without Administrator rights)
+        if not is_admin:
+            priv_box = tk.Frame(
+                card_inner,
+                bg=col_warn_bg,
+                highlightthickness=1,
+                highlightbackground=col_warn,
+                bd=0,
+            )
+            priv_box.pack(fill="x")
+            tk.Label(
+                priv_box,
+                text="● Run as Administrator for complete Event Log & ACL coverage.",
+                bg=col_warn_bg,
+                fg=col_warn,
+                font=("Segoe UI", 8, "bold"),
+                anchor="w",
+                justify="left",
+                wraplength=352,
+                padx=9,
+                pady=6,
+            ).pack(fill="x")
 
         # --- Buttons ---
-        def yes_action():
-            prompt.destroy()
+        def yes_action(_e=None):
+            try:
+                if prompt.winfo_exists():
+                    prompt.destroy()
+            except tk.TclError:
+                pass
             self.run_all_clicked()
 
-        def no_action():
-            prompt.destroy()
+        def no_action(_e=None):
+            try:
+                if prompt.winfo_exists():
+                    prompt.destroy()
+            except tk.TclError:
+                pass
 
-        btn_frame = tk.Frame(prompt, bg=p["bg_chrome"])
-        btn_frame.pack(pady=8)
-        prompt_btn_opts = dict(
-            width=6,
+        btn_frame = tk.Frame(body, bg=p["bg_chrome"])
+        btn_frame.pack(fill="x")
+
+        start_btn = tk.Button(
+            btn_frame,
+            text="Start Audit",
+            bg="#008C87",
+            fg="#FFFFFF",
+            activebackground="#007571",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=14,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+            command=yes_action,
+        )
+        cancel_btn = tk.Button(
+            btn_frame,
+            text="Cancel",
+            width=10,
             bg=p["dialog_btn_bg"],
             fg=p["fg_primary"],
             activebackground=p["dialog_btn_active_bg"],
             activeforeground=p["fg_primary"],
             relief=p["dialog_btn_relief"],
             bd=p["dialog_btn_bd"],
+            font=("Segoe UI", 9),
+            command=no_action,
         )
-        tk.Button(btn_frame, text="Yes", command=yes_action, **prompt_btn_opts).pack(side="left", padx=10)
-        tk.Button(btn_frame, text="No", command=no_action, **prompt_btn_opts).pack(side="left", padx=10)
+        start_btn.pack(side="right")
+        cancel_btn.pack(side="right", padx=(0, 8))
 
-        _apply_dark_titlebar(prompt, dark=(self._theme_mode == "dark"))
+        prompt.bind("<Return>", yes_action)
+        prompt.bind("<Escape>", no_action)
+
+        win_w = 428
+        prompt.update_idletasks()
+        win_h = max(164 if is_admin else 204, prompt.winfo_reqheight() + 4)
+        self.update_idletasks()
+        sw = prompt.winfo_screenwidth()
+        sh = prompt.winfo_screenheight()
+        try:
+            is_iconic = self.state() == "iconic"
+        except tk.TclError:
+            is_iconic = False
+        main_x = self.winfo_x()
+        main_y = self.winfo_y()
+        if is_iconic or main_x <= -10000 or main_y <= -10000:
+            pos_x = max(0, (sw - win_w) // 2)
+            pos_y = max(0, (sh - win_h) // 2)
+        else:
+            pos_x = max(0, min(main_x + (self.winfo_width() - win_w) // 2, max(0, sw - win_w)))
+            pos_y = max(0, min(main_y + (self.winfo_height() - win_h) // 2, max(0, sh - win_h)))
+        prompt.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+
         attach_native_modal(self, prompt)
         self.wait_window(prompt)
 
@@ -3823,37 +4514,31 @@ class OpSecGUI(tk.Tk):
         return "Windows" if sys.platform == "win32" else sys.platform
 
     def _format_host_pulse(self):
-        """Collect current OS version, CPU, memory, and disk telemetry via psutil."""
+        """Collect current OS version, CPU, memory, and disk telemetry (Kernel Pulse -> psutil fallback)."""
         os_version = getattr(self, "_welcome_os_version", None)
         if not os_version:
             os_version = self._resolve_system_version()
             self._welcome_os_version = os_version
 
-        try:
-            cpu_pct = psutil.cpu_percent(interval=None)
-        except Exception:
-            cpu_pct = 0.0
+        kp = getattr(self, "_kernel_pulse", None)
+        if kp is None:
+            kp = _KernelPulseSampler()
+            self._kernel_pulse = kp
 
-        try:
-            vm = psutil.virtual_memory()
-            mem_pct = vm.percent
-            mem_used_gb = vm.used / (1024 ** 3)
-            mem_total_gb = vm.total / (1024 ** 3)
+        cpu_pct = kp.sample_cpu()
+
+        mem_pct, mem_used_gb, mem_total_gb = kp.sample_memory()
+        if mem_used_gb is not None and mem_total_gb is not None:
             mem_detail = f"({mem_used_gb:.1f} / {mem_total_gb:.1f} GB)"
-        except Exception:
-            mem_pct = 0.0
+        else:
             mem_detail = ""
 
         sys_drive = (os.environ.get("SystemDrive") or "C:").rstrip("\\/")
         disk_label = f"Disk Usage ({sys_drive})"
-        try:
-            du = psutil.disk_usage(sys_drive + "\\")
-            disk_pct = du.percent
-            disk_used_gb = du.used / (1024 ** 3)
-            disk_total_gb = du.total / (1024 ** 3)
+        disk_pct, disk_used_gb, disk_total_gb = kp.sample_disk(sys_drive + "\\")
+        if disk_used_gb is not None and disk_total_gb is not None:
             disk_detail = f"({disk_used_gb:.1f} / {disk_total_gb:.1f} GB)"
-        except Exception:
-            disk_pct = 0.0
+        else:
             disk_detail = ""
 
         endpoint_lines = getattr(self, "_endpoint_status_lines", ["Checking endpoint status..."])
@@ -4272,16 +4957,13 @@ class OpSecGUI(tk.Tk):
     # --- Show cached result ---
     def show_cached_result(self, key):
         self._stop_host_pulse()
-        # Define time and date
-        now = datetime.now()
-        timestamp = now.strftime("[%Y-%m-%d %H:%M:%S] ")  # e.g. [2025-09-23 20:15:00]
         # Check both caches
         if key in getattr(self, "single_node_cache", {}):
             result = self.single_node_cache[key]
             source = "Single Node"
         elif key in getattr(self, "data_cache", {}):
             result = self.data_cache[key]
-            source = "Single Node"
+            source = "Audit Cache"
         else:
             messagebox.showwarning("No Data", f"No cached result available for '{key}'.")
             return
@@ -4445,6 +5127,8 @@ class OpSecGUI(tk.Tk):
             except tk.TclError:
                 pass
 
+        single_started_at = time.perf_counter()
+        self._emit_logfmt("INFO", "audit", "Single check started", check=title)
         log("\n")
         log(f"[Single Run] {title} started...", add_dot=True)
         animate_dots()
@@ -4463,6 +5147,8 @@ class OpSecGUI(tk.Tk):
                     pass
                 self._single_timeout_job = None
 
+            single_dur = time.perf_counter() - single_started_at
+            self._emit_logfmt("OK", "audit", "Single check completed", check=title, dur_s=f"{single_dur:.1f}")
             log("\n")
             log(f"[Single Run] {title} completed.", new_line=True)
 
@@ -4505,6 +5191,15 @@ class OpSecGUI(tk.Tk):
             if not _is_active():
                 return
             if worker_thread.is_alive():
+                single_dur = time.perf_counter() - single_started_at
+                self._emit_logfmt(
+                    "WARN",
+                    "audit",
+                    "Single check timed out",
+                    check=title,
+                    err="timeout",
+                    dur_s=f"{single_dur:.1f}",
+                )
                 log("\n")
                 log(f"[Single Run] {title} timeout after {MODULE_TIMEOUT}s", new_line=True)
                 self._current_single_run_id += 1
@@ -4653,6 +5348,8 @@ class OpSecGUI(tk.Tk):
                 _clear_all_audit_caches()
                 failed_checks = set()
                 total = len(self.checks)
+                audit_started_at = time.perf_counter()
+                self._emit_logfmt("INFO", "audit", "Full Security Audit started", host=hostname, checks=total)
 
                 audit_completed = False
 
@@ -4660,6 +5357,7 @@ class OpSecGUI(tk.Tk):
 
                     # --- Start module log & dots animation on main thread ---
                     dots_state = {"running": True, "count": 0}
+                    check_started_at = time.perf_counter()
 
                     def start_module_ui(t_name=title, state=dots_state):
                         _append_console(f" -> {t_name}")
@@ -4695,21 +5393,45 @@ class OpSecGUI(tk.Tk):
                     t = threading.Thread(target=run_module, daemon=True)
                     t.start()
                     t.join(MODULE_TIMEOUT)
+                    check_dur = time.perf_counter() - check_started_at
 
                     if t.is_alive():
                         _safe_append_console(f" Timeout after {MODULE_TIMEOUT}s\n")
+                        self._emit_logfmt(
+                            "WARN",
+                            "audit",
+                            "Check timed out",
+                            check=title,
+                            err="timeout",
+                            dur_s=f"{check_dur:.1f}",
+                        )
                         self.single_node_cache.pop(key, None)
                         failed_checks.add(key)
                         module_ok = False
                     else:
                         if result_container["error"]:
                             _safe_append_console(f" Error: {result_container['error']}\n")
+                            self._emit_logfmt(
+                                "ERROR",
+                                "audit",
+                                "Check failed",
+                                check=title,
+                                err=str(result_container["error"]),
+                                dur_s=f"{check_dur:.1f}",
+                            )
                             self.single_node_cache.pop(key, None)
                             failed_checks.add(key)
                             module_ok = False
                         else:
                             self.data_cache[key] = result_container["result"]
                             self.single_node_cache[key] = result_container["result"]
+                            self._emit_logfmt(
+                                "OK",
+                                "audit",
+                                "Check completed",
+                                check=title,
+                                dur_s=f"{check_dur:.1f}",
+                            )
                             module_ok = True
 
                     def finish_module_ui(state=dots_state, ok=module_ok):
@@ -4774,6 +5496,13 @@ class OpSecGUI(tk.Tk):
 
                     if calc_thread.is_alive():
                         _safe_append_console(f"[Calculation timeout after {CALCULATION_TIMEOUT}s]\n")
+                        self._emit_logfmt(
+                            "WARN",
+                            "audit",
+                            "Score calculation timed out",
+                            err="timeout",
+                            timeout_s=CALCULATION_TIMEOUT,
+                        )
 
                         assembled = {}
                         score = 0
@@ -4785,6 +5514,12 @@ class OpSecGUI(tk.Tk):
 
                     elif calc_container["error"]:
                         _safe_append_console(f"[Calculation error: {calc_container['error']}]\n")
+                        self._emit_logfmt(
+                            "ERROR",
+                            "audit",
+                            "Score calculation failed",
+                            err=str(calc_container["error"]),
+                        )
 
                         assembled = {}
                         score = 0
@@ -4827,7 +5562,15 @@ class OpSecGUI(tk.Tk):
                     self.data_cache["security_score"] = score
                     self.data_cache["report_timestamp"] = report_ts
 
-                    print("Security Audit Run completed")
+                    audit_dur = time.perf_counter() - audit_started_at
+                    self._emit_logfmt(
+                        "OK",
+                        "audit",
+                        "Full Security Audit completed",
+                        host=hostname,
+                        passed=f"{total - len(failed_checks)}/{total}",
+                        dur_s=f"{audit_dur:.1f}",
+                    )
             finally:
                 self.reset_run_all_flag()
                 _clear_all_audit_caches()
@@ -5060,7 +5803,6 @@ class OpSecGUI(tk.Tk):
         "NTLM Configuration": "Domain_Settings",
         "Proxy Configuration": "Proxy_Configuration",
         "SSL/TLS Interception": "SSL/TLS_Interception",
-        "Suspicious Activity": "Scan_Suspicious_Activity",
     }
 
     @staticmethod
