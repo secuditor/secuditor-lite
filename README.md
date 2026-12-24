@@ -124,8 +124,7 @@ Switch between them directly from the toolbar.
 ## Getting Started – Windows Release
 
 ### 1️⃣ Download
-- #### [SecuditorLite_2.5.1.zip](https://github.com/secuditor/secuditor-lite/releases/download/2.5.1/SecuditorLite_2.5.1.zip) (21.7 MB)
-- **SHA-256:** f599c6ae8ba781aaa402639189cba61d4ce5077185631de3a7c3f0f4ebca8c9a
+- #### [Latest release](https://github.com/secuditor/secuditor-lite/releases
 
 ### 2️⃣ Extract & Run
 - Unzip the file
