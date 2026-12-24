@@ -124,7 +124,7 @@ Switch between them directly from the toolbar.
 ## Getting Started – Windows Release
 
 ### 1️⃣ Download
-- #### [Latest release](https://github.com/secuditor/secuditor-lite/releases)
+- #### [Latest release](https://github.com/secuditor/secuditor-lite/releases/latest)
 
 ### 2️⃣ Extract & Run
 - Unzip the file
@@ -210,7 +210,6 @@ The following third-party packages are required:
 
 ```text
 requests>=2.32.0
-urllib3>=2.0.0
 certifi>=2024.0.0
 psutil>=5.9.0
 cryptography>=42.0.0
@@ -297,7 +296,7 @@ secuditor-lite/                       # Main repository root
 │   ├── secuditor_lite_main.py        # Main Tkinter GUI & scoring engine
 │   ├── secuditor_modules.py          # Windows system, security & update audits
 │   ├── secuditor_scanners.py         # SSL/TLS, proxy, process & path scanners
-│   ├── secuditor_utilities.py        # Traffic Flow, LAN, Wi-Fi, Filescan, NAT & Speed Test
+│   ├── secuditor_utilities.py        # Traffic Flow, LAN, Wi-Fi, Ping, Filescan, NAT & Speed Test
 │   └── secuditor_loader.py           # Configuration & local OUI SQLite cache loader
 │
 ├── CHANGELOG.md                      # Project change log
