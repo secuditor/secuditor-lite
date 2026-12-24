@@ -20,11 +20,20 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 2. Secuditor Branding
-The Secuditor name, logos, and other original branding elements are not included in the rights granted by this MIT License.
-This license does not grant permission to use the Secuditor name, logos, or other branding elements in connection with modified or redistributed versions of the Software.
-The MIT License does not grant trademark rights or permission to use the Secuditor name or logos in a manner that falsely implies official status, endorsement, or affiliation.
-This section does not restrict the rights granted under the MIT License to use, modify, and redistribute the Software itself.
+The Secuditor name, logos, and other original branding elements are not included 
+in the rights granted by this MIT License. This license does not grant permission 
+to use the Secuditor name, logos, or other branding elements in connection with 
+modified or redistributed versions of the Software.
+
+The MIT License does not grant trademark rights or permission to use the Secuditor 
+name or logos in a manner that falsely implies official status, endorsement, 
+or affiliation. This section does not restrict the rights granted under the 
+MIT License to use, modify, and redistribute the Software itself.
 
 3. Third-Party Components
-This Software includes third-party open-source components, libraries, and icons that are licensed separately. Their use and redistribution are subject to the terms of their respective licenses.
-A list of these components and links to their respective licenses is provided in the THIRD_PARTY_LICENSES.txt file included with the repository.
+This Software includes third-party open-source components, libraries, and icons that 
+are licensed separately. Their use and redistribution are subject to the terms of 
+their respective licenses. 
+
+A list of these components and links to their respective licenses is provided in the 
+THIRD_PARTY_LICENSES.txt file included with the repository.
