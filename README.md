@@ -9,12 +9,12 @@
 <br>
 
 <div align="center">
-<a href="#introduction"><b>Introduction</b></a> &nbsp; ✦ &nbsp;
-<a href="#presentation"><b>Presentation</b></a> &nbsp; ✦ &nbsp;
-<a href="#getting-started"><b>Download</b></a> &nbsp; ✦ &nbsp;
-<a href="#safety-ethics"><b>Safety & Ethics</b></a> &nbsp; ✦ &nbsp;
-<a href="#open-source"><b>Open Source</b></a> &nbsp; ✦ &nbsp;
-<a href="#more-info"><b>More Info</b></a>
+  <a href="#introduction"><kbd>&nbsp;Introduction&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#presentation"><kbd>&nbsp;Presentation&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#getting-started"><kbd>&nbsp;⬇ Download&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#safety-ethics"><kbd>&nbsp;Safety &amp; Ethics&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#open-source"><kbd>&nbsp;Open Source&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#more-info"><kbd>&nbsp;More Info&nbsp;</kbd></a>
 </div>
 
 ---
@@ -24,7 +24,7 @@
 
 # Secuditor Lite – Windows Security Tool
 
-**Secuditor Lite** is a free, Python-based diagnostic security tool for Windows endpoints and networks, featuring a user friendly GUI. It provides a simple and transparent way to assess system security, helping users identify vulnerabilities, suspicious activity, and misconfigurations while improving device Operational Security (OPSEC).
+**Secuditor Lite** is a free, Python-based diagnostic security tool for Windows endpoints and networks, featuring a user-friendly GUI. It provides a simple and transparent way to assess system security, helping users identify vulnerabilities, suspicious activity, and misconfigurations while improving device Operational Security (OPSEC).
 
 The tool also detects network elements, runs internet speed tests, and generates structured audit reports, all in one place. Suitable for both personal and organizational environments. Built for ethical security auditing.
 
@@ -100,21 +100,12 @@ Switch between them directly from the toolbar.
 
 <br>
 
-*Secuditor Wi-Fi Security Analyzer module*
-<p align="center">
-  <a>
-    <img src="img/secuditor-wifi-analyzer-prod.png" alt="Secuditor Wi-Fi Analyzer module" />
-  </a>
-</p>
+### Screenshots & Reports
 
-<br>
-
-*Secuditor LAN Discovery module*
-<p align="center">
-  <a>
-    <img src="img/secuditor-lan-discovery-prod.png" alt="Secuditor LAN Discovery module" />
-  </a>
-</p>
+- [Summary Report](img/secuditor-summary-report.png)
+- [Traffic Flow Monitor](img/secuditor-traffic-flow.png)
+- [Wi-Fi Security Analyzer](img/secuditor-wifi-analyzer.png)
+- [LAN Discovery & Port Scanner](img/secuditor-lan-discovery.png)
 
 ---
 <br>
@@ -194,7 +185,7 @@ Use responsibly and in compliance with local laws and regulations.
 
 ## Open Source
 
-Secuditor Lite is now open-source! You can explore, review, and contribute to the source code available in the **[src](./src/)** folder.
+Secuditor Lite is open-source! You can explore, review, and contribute to the source code available in the **[src](./src/)** folder.
 
 Contributions, suggestions, and bug reports are welcome (please see our **[Contributing](./CONTRIBUTING.md)** guidelines).
 
