@@ -11,10 +11,10 @@
 <div align="center">
   <a href="#introduction"><kbd>&nbsp;Introduction&nbsp;</kbd></a>&nbsp;&nbsp;
   <a href="#presentation"><kbd>&nbsp;Presentation&nbsp;</kbd></a>&nbsp;&nbsp;
-  <a href="#getting-started"><kbd>&nbsp;⬇ Download&nbsp;</kbd></a>&nbsp;&nbsp;
+  <a href="#getting-started"><kbd>&nbsp;Getting Started&nbsp;</kbd></a>&nbsp;&nbsp;
   <a href="#safety-ethics"><kbd>&nbsp;Safety &amp; Ethics&nbsp;</kbd></a>&nbsp;&nbsp;
   <a href="#open-source"><kbd>&nbsp;Open Source&nbsp;</kbd></a>&nbsp;&nbsp;
-  <a href="#more-info"><kbd>&nbsp;More Info&nbsp;</kbd></a>
+  <a href="#more-info"><kbd>&nbsp;Policies &amp; Docs&nbsp;</kbd></a>
 </div>
 
 ---
