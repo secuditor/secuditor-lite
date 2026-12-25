@@ -255,7 +255,7 @@ See the following files for details:
 
 <a name="more-info"></a>
 
-## Info, Links and Licenses
+## Info, Policies & Docs
 
 - **[Changelog](CHANGELOG.md)**
 - **[Contributing](CONTRIBUTING.md)**
